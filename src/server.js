@@ -36,6 +36,8 @@
 // aud (the site it was signed for), sid (for revoking one) and gen (bumped by sign-out-everywhere).
 // A wallet that isn't admitted (SIGNUP=invite) but is the recipient of a live link gets a recipient session instead:
 // scope 'recipient', 1 day, it can only read links addressed to it and sign out. No uploads, no files, no quota.
+// SHARING=invited (default): only invited wallets (ALLOWED_KEYS) can POST /v1/links or PUT /v1/links/:id/recipient,
+// even with SIGNUP=open; anyone else gets 403 { error: 'sharing_invite_only', message }. Existing links still open.
 import { createServer } from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream, createWriteStream, mkdirSync } from 'node:fs';
@@ -51,8 +53,17 @@ const PROD = env.NODE_ENV === 'production';
 const PORT = Number(env.PORT || 8787);
 const HOST = env.HOST || '127.0.0.1';
 const DATA = env.DATA_DIR || join(process.cwd(), 'data');
-const ORIGINS = (env.ALLOWED_ORIGINS || (PROD ? 'https://bdrivex.com,https://www.bdrivex.com' : 'http://127.0.0.1:5173,http://localhost:5173'))
-  .split(',').map((s) => s.trim()).filter(Boolean);
+// One account on every b*X site (owner, 12 Dec 2026): a bWalletX user who signs in on any of our sites is the same
+// bDriveX user, so every b*X site can sign them in here. Each token still works only on the site it was signed for.
+// Exact domains only: other people own look-alike names (b3dx.com, bcorpx.com), and a site on this list can read and
+// change the user's files (ciphertext only; file keys stay wrapped by the wallet). Add new b*X sites here.
+const BX_SITES = ['bdrivex.com', 'brecordx.com', 'bwalletx.com', 'web.bwalletx.com', 'bchatx.com', 'bmusicx.com',
+  'bmoviesx.com', 'bvideox.com', 'bwriterx.com', 'bvaultx.com', 'bpicsx.com', 'bjobsx.com', 'bsharesx.com', 'bcalx.com',
+  'bmailx.com', 'bstorex.com', 'bmarketx.com', 'bsvex.com', 'bmodelx.com', 'badvertisingx.com'];
+const BX_ORIGINS = BX_SITES.flatMap((d) => (d.split('.').length > 2 ? [`https://${d}`] : [`https://${d}`, `https://www.${d}`]));
+// ALLOWED_ORIGINS adds to the b*X list (production) or to the local dev pages; it never removes a b*X site.
+const ORIGINS = [...new Set([...(PROD ? BX_ORIGINS : ['http://127.0.0.1:5173', 'http://localhost:5173']),
+  ...(env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean)])];
 const GiB = 1024 ** 3;
 // Open sign-up, free storage (owner, 2 Nov 2026): anyone with a bWalletX gets QUOTA_BYTES until payments exist.
 // QUOTA_OVERRIDES="<identityKey>:<bytes>,..." gives the owner and team more, server-side only.
@@ -68,12 +79,17 @@ const CHUNK_MAX = 32 * 1024 * 1024;
 const PUT_MAX = 64 * 1024 * 1024;
 const SESSION_DAYS = 7;
 const RECIPIENT_SESSION_HOURS = 24;
-// Who can sign in (CTO, 2 Nov 2026): SIGNUP=invite (default in production) admits only ALLOWED_KEYS, the owner, the
-// team and invitees, until the Online Safety Act risk assessment, terms and takedown route are in place. SIGNUP=open
-// admits any bWalletX. Local dev defaults to open.
-const SIGNUP = env.SIGNUP || (PROD ? 'invite' : 'open');
+// Who can sign in (owner, 12 Dec 2026): sign-up is open. Any bWalletX gets a bDriveX account, the same one on every
+// b*X site. SIGNUP=invite (only ALLOWED_KEYS) stays as an emergency switch; it is no longer the default anywhere.
+const SIGNUP = env.SIGNUP || 'open';
 if (!['open', 'invite'].includes(SIGNUP)) throw new Error('SIGNUP must be open or invite.');
 const ALLOWED_KEYS = new Set((env.ALLOWED_KEYS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
+// Who can share (owner, 3 Nov 2026): sign-up can open for private storage while links, which let one wallet's file
+// reach another person, stay with invited wallets (ALLOWED_KEYS, the same list SIGNUP=invite uses) until the legal
+// pack is done. SHARING=invited (the default everywhere) gates making and binding links; SHARING=open lets any
+// signed-in wallet make them. Links that already exist keep working either way.
+const SHARING = env.SHARING || 'invited';
+if (!['open', 'invited'].includes(SHARING)) throw new Error('SHARING must be open or invited.');
 const TRUST_PROXY = env.TRUST_PROXY === '1';
 
 let SECRET = env.SESSION_SECRET || '';
@@ -114,10 +130,11 @@ const nonceStore = {
 
 // ---------- small HTTP helpers
 
+// `code`, when given, goes out as { error: code, message } so a client can tell this refusal from the others.
 class HttpError extends Error {
-  constructor(status, message, headers) { super(message); this.status = status; this.headers = headers; }
+  constructor(status, message, headers, code) { super(message); this.status = status; this.headers = headers; this.code = code; }
 }
-const fail = (status, message, headers) => { throw new HttpError(status, message, headers); };
+const fail = (status, message, headers, code) => { throw new HttpError(status, message, headers, code); };
 
 function send(res, status, body, headers = {}) {
   if (body === undefined || body === null) { res.writeHead(status, headers); return res.end(); }
@@ -165,7 +182,10 @@ function cors(req, res, isPublic) {
   res.setHeader('access-control-expose-headers', 'Upload-Offset, Upload-Length, Content-Range, Content-Length, Accept-Ranges');
 }
 
-const admitted = (key) => SIGNUP === 'open' || ALLOWED_KEYS.has(key);
+const invited = (key) => ALLOWED_KEYS.has(key);
+const admitted = (key) => SIGNUP === 'open' || invited(key);
+const canShare = (key) => SHARING === 'open' || invited(key);
+const SHARING_SHUT = 'Sharing links are invite-only for now. Your storage works as normal.';
 const genOf = (owner) => S.sessions.gen.get(owner)?.gen ?? 0;
 /** The verified session on this request, or a 401. */
 async function sessionFrom(req) {
@@ -186,6 +206,7 @@ async function auth(req, r) {
   const s = await sessionFrom(req);
   if (isRecipientSession(s)) { if (!r.recipientOk) fail(403, 'This sign-in can only open files sent to you.'); }
   else if (!admitted(s.sub)) fail(403, 'bDriveX is invite-only for now, and this wallet is not on the list.');
+  else if (r.share && !canShare(s.sub)) fail(403, SHARING_SHUT, undefined, 'sharing_invite_only');
   req.session = s;
   return s.sub;
 }
@@ -277,7 +298,7 @@ const route = (method, pattern, fn, opts = {}) => routes.push({ method, pattern,
 route('POST', /^\/v1\/auth\/challenge$/, async (req) => {
   limit(req, 'auth', 30, 600_000);
   const origin = req.headers.origin;
-  if (!origin || !ORIGINS.includes(origin)) fail(403, 'Sign in from bdrivex.com.');
+  if (!origin || !ORIGINS.includes(origin)) fail(403, 'Sign in from bdrivex.com or another b*X site.');
   const { identityKey } = await readJson(req);
   try { return [200, await createChallenge({ origin, identityKey, store: nonceStore })]; }
   catch (e) { fail(400, e.message); }
@@ -286,7 +307,7 @@ route('POST', /^\/v1\/auth\/challenge$/, async (req) => {
 route('POST', /^\/v1\/auth\/verify$/, async (req) => {
   limit(req, 'auth', 30, 600_000);
   const origin = req.headers.origin;
-  if (!origin || !ORIGINS.includes(origin)) fail(403, 'Sign in from bdrivex.com.');
+  if (!origin || !ORIGINS.includes(origin)) fail(403, 'Sign in from bdrivex.com or another b*X site.');
   const b = await readJson(req);
   const key = await verifySignIn({ origin, store: nonceStore, identityKey: b.identityKey, nonce: b.nonce, signature: b.signature });
   if (!key) fail(401, 'That signature was not accepted. Start again.');
@@ -469,7 +490,7 @@ route('POST', /^\/v1\/links$/, async (req, owner) => {
   const expiresAt = t + (ttl ?? max) * 1000;
   S.links.add.run(id, owner, hash, t, expiresAt, r.recipient, r.recipientWrap, r.recipientLabel);
   return [201, { id, createdAt: t, expiresAt, bound: !!r.recipient }];
-}, { auth: true });
+}, { auth: true, share: true });
 
 // Bind a link to one person, or put the wrap in place once the wallet has made it (it needs the link id).
 // A link's recipient can be set once and never changed: for someone else, make a new link.
@@ -483,7 +504,7 @@ route('PUT', /^\/v1\/links\/([\w-]+)\/recipient$/, async (req, owner, [id]) => {
   if (l.recipient && !same(l.recipient, r.recipient)) fail(409, 'This link is already for someone else. Make a new link.');
   S.links.bind.run(r.recipient, r.recipientWrap, r.recipientLabel ?? l.recipient_label ?? null, id, owner);
   return [204, null];
-}, { auth: true });
+}, { auth: true, share: true });
 
 route('DELETE', /^\/v1\/links\/([\w-]+)$/, async (req, owner, [id]) => {
   const l = ID.test(id) && S.links.get.get(id);
@@ -579,12 +600,13 @@ const server = createServer(async (req, res) => {
     if (res.headersSent) return res.destroy();
     if (!(e instanceof HttpError)) console.error('[bdrivex]', req.method, path, e);
     const status = e instanceof HttpError ? e.status : 500;
-    send(res, status, { error: e instanceof HttpError ? e.message : 'Something went wrong on our side.' }, e.headers);
+    const body = !(e instanceof HttpError) ? { error: 'Something went wrong on our side.' } : e.code ? { error: e.code, message: e.message } : { error: e.message };
+    send(res, status, body, e.headers);
     if (status !== 500) req.resume();
   }
 });
 server.requestTimeout = 0; // big chunks on slow links; headersTimeout still applies
-server.listen(PORT, HOST, () => console.log(`[bdrivex] api on http://${HOST}:${PORT} · data ${DATA} · origins ${ORIGINS.join(' ')} · sign-up ${SIGNUP}`));
+server.listen(PORT, HOST, () => console.log(`[bdrivex] api on http://${HOST}:${PORT} · data ${DATA} · origins ${ORIGINS.join(' ')} · sign-up ${SIGNUP} · sharing ${SHARING}`));
 
 // Abandoned uploads (no chunk for 2 days) are cleared out hourly.
 setInterval(async () => {
