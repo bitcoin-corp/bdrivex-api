@@ -16,7 +16,8 @@ Node 22.13+ (`node:sqlite`), no native dependencies. Metadata in `DATA_DIR/bdriv
 
 ## Auth
 
-1. `POST /v1/auth/challenge {identityKey?}` with an `Origin` on `ALLOWED_ORIGINS` returns `{nonce, message, protocolID, keyID, expiresAt}`.
+1. `POST /v1/auth/challenge {identityKey?}` with an `Origin` from a b*X site (the `BX_SITES` list in `src/server.js`, plus
+   `ALLOWED_ORIGINS`) returns `{nonce, message, protocolID, keyID, expiresAt}`.
    `identityKey` is optional (connect 0.5.5+): without it the wallet can give the key and the signature in one sheet, and
    step 3 binds the key claimed there; the signature must still be from exactly that key.
 2. The wallet signs `message`: `createSignature({protocolID, keyID, counterparty: 'anyone', data: utf8(message)})`.
@@ -26,7 +27,11 @@ Node 22.13+ (`node:sqlite`), no native dependencies. Metadata in `DATA_DIR/bdriv
 
 Tokens last 7 days and carry `aud` (the origin they were signed for: a request with a different `Origin` is refused),
 `sid` (revoked by sign-out) and `gen` (bumped by sign-out-everywhere). Agents and CLIs send no `Origin`.
-`SIGNUP=invite` (the production default) admits only `ALLOWED_KEYS`; `SIGNUP=open` admits any bWalletX.
+**One account on every b*X site** (owner, 12 Dec 2026): a wallet is the same bDriveX user whichever b*X site signs it
+in (brecordx.com, bchatx.com, bwalletx.com…); each token still works only on its own site. Sign-up is open by default
+everywhere; `SIGNUP=invite` (only `ALLOWED_KEYS`) is kept as an emergency switch. `ALLOWED_ORIGINS` adds origins to
+the b*X list and never removes one. Add new b*X sites to `BX_SITES` (exact domains only: look-alikes such as b3dx.com
+are someone else's).
 A wallet that isn't admitted but is the recipient of a live link (v1.2) gets a **recipient session** instead
 (`scope: 'recipient'`, 1 day, rate-limited): it can read links addressed to it and sign out, nothing else.
 

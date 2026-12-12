@@ -226,14 +226,14 @@ const startServer = async (port, dir, extra = {}) => {
 {
   const P2 = 8798, B2 = `http://127.0.0.1:${P2}`, d2 = mkdtempSync(join(tmpdir(), 'bdrivex-test-'));
   const o2 = new ProtoWallet(PrivateKey.fromRandom()), o2k = (await o2.getPublicKey({ identityKey: true })).publicKey;
-  const s2 = await startServer(P2, d2, { ALLOWED_KEYS: `${identityKey},${o2k}` });
+  const s2 = await startServer(P2, d2, { SIGNUP: 'invite', ALLOWED_KEYS: `${identityKey},${o2k}` });
   const sign = async (w, k) => {
     const c = await (await fetch(B2 + '/v1/auth/challenge', { method: 'POST', headers: { 'content-type': 'application/json', origin: ORIGIN }, body: JSON.stringify({ identityKey: k }) })).json();
     const { signature } = await w.createSignature({ protocolID: c.protocolID, keyID: c.keyID, counterparty: 'anyone', data: Array.from(new TextEncoder().encode(c.message)) });
     return fetch(B2 + '/v1/auth/verify', { method: 'POST', headers: { 'content-type': 'application/json', origin: ORIGIN }, body: JSON.stringify({ identityKey: k, nonce: c.nonce, signature: Array.from(signature) }) });
   };
   const ownerRes = await sign(wallet, identityKey);
-  ok(ownerRes.status === 200, 'production defaults to invite-only: an invited wallet signs in');
+  ok(ownerRes.status === 200, 'with SIGNUP=invite an invited wallet signs in');
   ok((await sign(stranger, sk)).status === 403, 'and a wallet not on the list is refused');
 
   // ---- v1.2: send to one person
@@ -459,7 +459,7 @@ const startServer = async (port, dir, extra = {}) => {
   old.prepare('INSERT INTO links (id, owner, hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)').run(lid, identityKey, hh, Date.now(), Date.now() + 86400e3);
   ok(!old.prepare('PRAGMA table_info(links)').all().some((c) => c.name === 'recipient'), 'the v1.1 database has no recipient columns');
   old.close();
-  const s3 = await startServer(P3, d3, { ALLOWED_KEYS: identityKey });
+  const s3 = await startServer(P3, d3, { SIGNUP: 'invite', ALLOWED_KEYS: identityKey });
   const db3 = new DatabaseSync(join(d3, 'bdrivex.db'));
   const cols = db3.prepare('PRAGMA table_info(links)').all().map((c) => c.name);
   ok(['recipient', 'recipient_wrap', 'recipient_label'].every((c) => cols.includes(c)), `after start the links table has ${cols.slice(-3).join(', ')}`);
@@ -471,9 +471,41 @@ const startServer = async (port, dir, extra = {}) => {
   ok(li.meta.name === 'old.bin' && d4.sha256 === sha(plain), 'a link made before the migration still opens and downloads');
   s3.kill();
   // a second start on the migrated database is a no-op
-  const s3b = await startServer(P3, d3, { ALLOWED_KEYS: identityKey });
+  const s3b = await startServer(P3, d3, { SIGNUP: 'invite', ALLOWED_KEYS: identityKey });
   ok((await fetch(B3 + '/health')).status === 200, 'starting again on the migrated database works (migration is idempotent)');
   s3b.kill(); rmSync(d3, { recursive: true, force: true });
+}
+
+// ---- production defaults (owner, 12 Dec 2026): open sign-up, one account on every b*X site
+console.log('production defaults: open sign-up, every b*X site');
+{
+  const P5 = 8795, B5 = `http://127.0.0.1:${P5}`, d5 = mkdtempSync(join(tmpdir(), 'bdrivex-test-'));
+  const s5 = await startServer(P5, d5, {}); // no SIGNUP, no ALLOWED_KEYS; ALLOWED_ORIGINS only adds the test page
+  const nw = new ProtoWallet(PrivateKey.fromRandom()), nk = (await nw.getPublicKey({ identityKey: true })).publicKey; // a brand-new wallet
+  const signFrom = async (origin) => {
+    const cr = await fetch(B5 + '/v1/auth/challenge', { method: 'POST', headers: { 'content-type': 'application/json', origin }, body: JSON.stringify({ identityKey: nk }) });
+    if (cr.status !== 200) return { status: cr.status };
+    const c = await cr.json();
+    const { signature } = await nw.createSignature({ protocolID: c.protocolID, keyID: c.keyID, counterparty: 'anyone', data: Array.from(new TextEncoder().encode(c.message)) });
+    const vr = await fetch(B5 + '/v1/auth/verify', { method: 'POST', headers: { 'content-type': 'application/json', origin }, body: JSON.stringify({ identityKey: nk, nonce: c.nonce, signature: Array.from(signature) }) });
+    return { status: vr.status, cors: vr.headers.get('access-control-allow-origin'), ...(vr.status === 200 ? await vr.json() : {}) };
+  };
+  const fromRecord = await signFrom('https://brecordx.com');
+  ok(fromRecord.status === 200 && fromRecord.token, 'a new wallet signs up from brecordx.com with no invite');
+  ok(fromRecord.cors === 'https://brecordx.com', 'and brecordx.com gets the CORS header');
+  const fromDrive = await signFrom('https://www.bdrivex.com');
+  ok(fromDrive.status === 200, 'the same wallet signs in on www.bdrivex.com');
+  ok((await signFrom('https://web.bwalletx.com')).status === 200, 'and on web.bwalletx.com');
+  ok((await signFrom('https://b3dx.com')).status === 403, 'a look-alike domain that is not ours is refused');
+  ok((await signFrom('https://evil.brecordx.com.example')).status === 403, 'and so is a lookalike host');
+  ok((await signFrom(ORIGIN)).status === 200, 'ALLOWED_ORIGINS adds to the b*X list');
+  const body5 = randomBytes(4096);
+  const up5 = await uploadFile({ base: B5, token: fromRecord.token, source: { size: body5.length, read: async (a, b) => new Uint8Array(body5.subarray(a, b)) }, name: 'record.brx.json', type: 'application/json' });
+  const list5 = await (await fetch(B5 + '/v1/files', { headers: { authorization: `Bearer ${fromDrive.token}`, origin: 'https://www.bdrivex.com' } })).json();
+  ok(list5.files?.some((f) => f.hash === up5.hash), 'a file saved from brecordx.com is in the same account on bdrivex.com');
+  const wrongSite = await fetch(B5 + '/v1/files', { headers: { authorization: `Bearer ${fromRecord.token}`, origin: 'https://www.bdrivex.com' } });
+  ok(wrongSite.status === 401, 'but the brecordx.com token itself still works only on brecordx.com');
+  s5.kill(); rmSync(d5, { recursive: true, force: true });
 }
 
 console.log(failures ? `\n${failures} FAILED` : '\nall passed');

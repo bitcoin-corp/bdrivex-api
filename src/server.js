@@ -53,8 +53,17 @@ const PROD = env.NODE_ENV === 'production';
 const PORT = Number(env.PORT || 8787);
 const HOST = env.HOST || '127.0.0.1';
 const DATA = env.DATA_DIR || join(process.cwd(), 'data');
-const ORIGINS = (env.ALLOWED_ORIGINS || (PROD ? 'https://bdrivex.com,https://www.bdrivex.com' : 'http://127.0.0.1:5173,http://localhost:5173'))
-  .split(',').map((s) => s.trim()).filter(Boolean);
+// One account on every b*X site (owner, 12 Dec 2026): a bWalletX user who signs in on any of our sites is the same
+// bDriveX user, so every b*X site can sign them in here. Each token still works only on the site it was signed for.
+// Exact domains only: other people own look-alike names (b3dx.com, bcorpx.com), and a site on this list can read and
+// change the user's files (ciphertext only; file keys stay wrapped by the wallet). Add new b*X sites here.
+const BX_SITES = ['bdrivex.com', 'brecordx.com', 'bwalletx.com', 'web.bwalletx.com', 'bchatx.com', 'bmusicx.com',
+  'bmoviesx.com', 'bvideox.com', 'bwriterx.com', 'bvaultx.com', 'bpicsx.com', 'bjobsx.com', 'bsharesx.com', 'bcalx.com',
+  'bmailx.com', 'bstorex.com', 'bmarketx.com', 'bsvex.com', 'bmodelx.com', 'badvertisingx.com'];
+const BX_ORIGINS = BX_SITES.flatMap((d) => (d.split('.').length > 2 ? [`https://${d}`] : [`https://${d}`, `https://www.${d}`]));
+// ALLOWED_ORIGINS adds to the b*X list (production) or to the local dev pages; it never removes a b*X site.
+const ORIGINS = [...new Set([...(PROD ? BX_ORIGINS : ['http://127.0.0.1:5173', 'http://localhost:5173']),
+  ...(env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean)])];
 const GiB = 1024 ** 3;
 // Open sign-up, free storage (owner, 2 Nov 2026): anyone with a bWalletX gets QUOTA_BYTES until payments exist.
 // QUOTA_OVERRIDES="<identityKey>:<bytes>,..." gives the owner and team more, server-side only.
@@ -70,10 +79,9 @@ const CHUNK_MAX = 32 * 1024 * 1024;
 const PUT_MAX = 64 * 1024 * 1024;
 const SESSION_DAYS = 7;
 const RECIPIENT_SESSION_HOURS = 24;
-// Who can sign in (CTO, 2 Nov 2026): SIGNUP=invite (default in production) admits only ALLOWED_KEYS, the owner, the
-// team and invitees, until the Online Safety Act risk assessment, terms and takedown route are in place. SIGNUP=open
-// admits any bWalletX. Local dev defaults to open.
-const SIGNUP = env.SIGNUP || (PROD ? 'invite' : 'open');
+// Who can sign in (owner, 12 Dec 2026): sign-up is open. Any bWalletX gets a bDriveX account, the same one on every
+// b*X site. SIGNUP=invite (only ALLOWED_KEYS) stays as an emergency switch; it is no longer the default anywhere.
+const SIGNUP = env.SIGNUP || 'open';
 if (!['open', 'invite'].includes(SIGNUP)) throw new Error('SIGNUP must be open or invite.');
 const ALLOWED_KEYS = new Set((env.ALLOWED_KEYS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
 // Who can share (owner, 3 Nov 2026): sign-up can open for private storage while links, which let one wallet's file
@@ -290,7 +298,7 @@ const route = (method, pattern, fn, opts = {}) => routes.push({ method, pattern,
 route('POST', /^\/v1\/auth\/challenge$/, async (req) => {
   limit(req, 'auth', 30, 600_000);
   const origin = req.headers.origin;
-  if (!origin || !ORIGINS.includes(origin)) fail(403, 'Sign in from bdrivex.com.');
+  if (!origin || !ORIGINS.includes(origin)) fail(403, 'Sign in from bdrivex.com or another b*X site.');
   const { identityKey } = await readJson(req);
   try { return [200, await createChallenge({ origin, identityKey, store: nonceStore })]; }
   catch (e) { fail(400, e.message); }
@@ -299,7 +307,7 @@ route('POST', /^\/v1\/auth\/challenge$/, async (req) => {
 route('POST', /^\/v1\/auth\/verify$/, async (req) => {
   limit(req, 'auth', 30, 600_000);
   const origin = req.headers.origin;
-  if (!origin || !ORIGINS.includes(origin)) fail(403, 'Sign in from bdrivex.com.');
+  if (!origin || !ORIGINS.includes(origin)) fail(403, 'Sign in from bdrivex.com or another b*X site.');
   const b = await readJson(req);
   const key = await verifySignIn({ origin, store: nonceStore, identityKey: b.identityKey, nonce: b.nonce, signature: b.signature });
   if (!key) fail(401, 'That signature was not accepted. Start again.');
