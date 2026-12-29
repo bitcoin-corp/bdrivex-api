@@ -164,7 +164,8 @@ console.log('signed requests');
 
 // ---- the route
 console.log('the route');
-const servers = [];
+const servers = [], P = 20_000 + (process.pid % 20_000); // its own ports, so two runs at once don't meet
+
 process.on('exit', () => { servers.forEach((s) => s.kill()); rmSync(dir, { recursive: true, force: true }); });
 async function serve(port, extra) {
   const base = `http://127.0.0.1:${port}`;
@@ -178,13 +179,13 @@ async function serve(port, extra) {
   return { base, log: () => log, post: (body, h = {}) => fetch(base + '/v1/wallet-backup', { method: 'POST', headers: { 'content-type': 'application/json', origin: 'chrome-extension://abc', ...h }, body: typeof body === 'string' ? body : JSON.stringify(body) }) };
 }
 {
-  const off = await serve(8811, {});
+  const off = await serve(P, {});
   const who = await person();
   const r = await off.post(await signed(who, 'head', {}, { at: Date.now(), origin: off.base }));
   is([r.status, await r.json()], [503, { error: 'not-available' }], 'off unless switched on');
-  ok(!existsSync(join(dir, '8811', 'wallet-backup.db')), 'and no database is made');
+  ok(!existsSync(join(dir, String(P), 'wallet-backup.db')), 'and no database is made');
 
-  const on = await serve(8812, { WALLET_BACKUP_ENABLED: '1', WALLET_BACKUP_MIN_FREE_BYTES: '1', WALLET_BACKUP_TIDY_MS: '100', WALLET_BACKUP_IDLE_MS: '900', WALLET_BACKUP_BYTES_PER_IP_HOUR: String(9 * 2 ** 20) });
+  const on = await serve(P + 1, { WALLET_BACKUP_ENABLED: '1', WALLET_BACKUP_MIN_FREE_BYTES: '1', WALLET_BACKUP_TIDY_MS: '100', WALLET_BACKUP_IDLE_MS: '900', WALLET_BACKUP_BYTES_PER_IP_HOUR: String(9 * 2 ** 20) });
   const ask = async (op, payload = {}, h) => { const x = await on.post(await signed(who, op, payload, { at: Date.now(), origin: on.base }), h); return [x.status, await x.json(), x.headers]; };
   const bundle = JSON.stringify({ kind: 'bwallet-backup', ct: 'SEALED-' + 'A'.repeat(3_900_000) });
   const put = await ask('put', { expect: 0, bundle });
@@ -211,7 +212,7 @@ async function serve(port, extra) {
   is(v6, [200, 200, 429, 200], 'one IPv6 household counts as one address, its neighbour does not');
   ok(![who.key, 'SEALED'].some((x) => on.log().includes(x)), 'nothing about the wallet in the log');
 
-  const snap = join(dir, 'snap.db'), db = join(dir, '8812', 'wallet-backup.db'), run = () => spawnSync(process.execPath, [join(here, '../scripts/wallet-backup-snapshot.mjs'), db, snap], { encoding: 'utf8' });
+  const snap = join(dir, 'snap.db'), db = join(dir, String(P + 1), 'wallet-backup.db'), run = () => spawnSync(process.execPath, [join(here, '../scripts/wallet-backup-snapshot.mjs'), db, snap], { encoding: 'utf8' });
   const one = run();
   ok(one.status === 0 && /^ok, \d+ sealed/m.test(one.stdout), `a snapshot while it runs: ${one.stdout.trim()}${one.stderr.replace(/.*ExperimentalWarning[^]*/, '')}`);
   ok(run().status === 2, 'it never writes over a file');
@@ -236,11 +237,17 @@ async function serve(port, extra) {
   await new Promise((r) => setTimeout(r, 100));
   is((await ask('head', {}, { 'x-forwarded-for': '6.6.6.6' }))[0], 200, 'a hundred stalled requests don’t hold up even their own address');
   is([...new Set(await Promise.all(slow))], ['cut'], 'and are cut off');
+  const bits = request(on.base + '/v1/wallet-backup', { method: 'POST', headers: { 'content-type': 'application/json' } });
+  const answer = new Promise((r) => bits.on('response', (x) => { let t = ''; x.on('data', (d) => { t += d; }).on('end', () => r([x.statusCode, t])); }));
+  const small = JSON.stringify(await signed(who, 'put', { expect: (await ask('head'))[1].n, bundle: 'é'.repeat(50_000) }, { at: Date.now(), origin: on.base }));
+  for (const b = Buffer.from(small); ;) { for (let i = 0; i < b.length; i += 997) { bits.write(b.subarray(i, i + 997)); if (i % 9970 === 0) await new Promise((r) => setImmediate(r)); } break; }
+  bits.end();
+  is((await answer)[0], 200, 'a copy sent in many small pieces is put together exactly');
   const heavy = await Promise.all([...Array(20)].map(() => send('7.7.7.7', 'x'.repeat(4_100_000))));
   ok(heavy.includes(429) && heavy.includes('cut'), 'one address can only have 64 MB waiting');
   is((await ask('head'))[0], 200, 'others are not held up');
 
-  const full = await serve(8813, { WALLET_BACKUP_ENABLED: '1', WALLET_BACKUP_MIN_FREE_BYTES: String(2 ** 52) });
+  const full = await serve(P + 2, { WALLET_BACKUP_ENABLED: '1', WALLET_BACKUP_MIN_FREE_BYTES: String(2 ** 52) });
   const f = await full.post(await signed(who, 'put', { expect: 0, bundle: 'x' }, { at: Date.now(), origin: full.base }));
   is([f.status, await f.json()], [503, { error: 'full' }], 'a nearly full disk takes no new copies');
 }

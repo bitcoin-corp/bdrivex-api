@@ -612,25 +612,38 @@ const BACKUP_HELD = 256 * 1024 * 1024, BACKUP_HELD_PER_IP = 64 * 1024 * 1024;
 const BACKUP_BODY_MS = Number(env.WALLET_BACKUP_BODY_MS || 120_000), BACKUP_IDLE_MS = Number(env.WALLET_BACKUP_IDLE_MS || 15_000);
 const heldBy = new Map();
 let heldAll = 0;
-/** The parsed body, or null when too much is being held already. */
+const BLOCK = 64 * 1024;
+/**
+ * The parsed body, or null when too much is being held already. Pieces are copied into blocks and the blocks are what
+ * is counted, one from the start, so neither many tiny pieces nor many idle requests cost more than the count says.
+ */
 async function backupBody(req, from) {
-  const parts = [];
+  const blocks = [];
   let n = 0;
-  const late = setTimeout(() => req.destroy(), BACKUP_BODY_MS);
-  const idle = setTimeout(() => req.destroy(), BACKUP_IDLE_MS);
+  const grow = () => {
+    if (heldAll + BLOCK > BACKUP_HELD || (heldBy.get(from) ?? 0) + BLOCK > BACKUP_HELD_PER_IP) return false;
+    heldAll += BLOCK; heldBy.set(from, (heldBy.get(from) ?? 0) + BLOCK);
+    blocks.push(Buffer.allocUnsafeSlow(BLOCK));
+    return true;
+  };
+  if (!grow()) return null;
+  const late = setTimeout(() => req.destroy(), BACKUP_BODY_MS), idle = setTimeout(() => req.destroy(), BACKUP_IDLE_MS);
   try {
     for await (const c of req) {
       idle.refresh();
-      n += c.length; heldAll += c.length; heldBy.set(from, (heldBy.get(from) ?? 0) + c.length);
-      if (n > BACKUP_BODY) fail(413, 'too-big');
-      if (heldAll > BACKUP_HELD || heldBy.get(from) > BACKUP_HELD_PER_IP) return null;
-      parts.push(c);
+      if (n + c.length > BACKUP_BODY) fail(413, 'too-big');
+      for (let at = 0; at < c.length;) {
+        const used = n - (blocks.length - 1) * BLOCK;
+        if (used === BLOCK) { if (!grow()) return null; continue; }
+        const k = c.copy(blocks.at(-1), used, at);
+        at += k; n += k;
+      }
     }
-    try { return JSON.parse(Buffer.concat(parts).toString('utf8')) ?? {}; } catch { return fail(400, 'bad-request'); }
+    try { return JSON.parse(Buffer.concat(blocks, n).toString('utf8')) ?? {}; } catch { return fail(400, 'bad-request'); }
   } finally {
     clearTimeout(late); clearTimeout(idle);
-    heldAll -= n;
-    const left = heldBy.get(from) - n;
+    heldAll -= blocks.length * BLOCK;
+    const left = heldBy.get(from) - blocks.length * BLOCK;
     if (left > 0) heldBy.set(from, left); else heldBy.delete(from);
   }
 }
