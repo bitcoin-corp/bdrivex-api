@@ -138,6 +138,10 @@ at the top of `src/wallet-backup.js`. It is off (503) unless `WALLET_BACKUP_ENAB
   `WALLET_BACKUP_MIN_FREE_BYTES` (4 GB of disk left alone). Past them a wallet still saves inside what it has, or 256 KB;
   its older copies make way. From 60% the log says `wallet backup: N% full` once an hour. A 64 KB backup with its whole
   history is about 8 MB, so 8 GB is roughly 1,000 active wallets.
+- **nginx, before switching it on**: this address must collect the whole request first, so slow or stalled ones never
+  reach the server (the rest of the site streams uploads, so it stays off there):
+  `location = /v1/wallet-backup { proxy_request_buffering on; client_max_body_size 5m; client_body_timeout 15s; … }`
+  with the same proxy headers as `location /`.
 - `WALLET_BACKUP_ORIGIN` is the address wallets sign for (default `https://files.bdrivex.com` in production).
 
 ## Licence
