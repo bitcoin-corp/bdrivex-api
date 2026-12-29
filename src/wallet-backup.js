@@ -63,6 +63,9 @@ async function verifyRequest(b, origin, now) {
 const RECENT_MAX = 48, DAILY = 30, MONTHLY = 12, BEFORE_SHRUNK_MAX = 10, BEFORE_SHRUNK_DAYS = 90;
 /** What one key's copies may add up to. Only wallets with very large copies ever meet it. */
 export const BYTES_PER_KEY = 96 * 1024 * 1024;
+/** And in its first week, so wallets made only to fill the store can't take much each. */
+export const BYTES_NEW_KEY = 12 * 1024 * 1024;
+const NEW_KEY_MS = 7 * DAY;
 
 /**
  * Which copies to keep. `copies`: [{ n, at, size, shrunk }]. Returns a Set of n.
@@ -105,7 +108,7 @@ export function openBackupStore(file, { budget = BYTES_PER_KEY } = {}) {
     PRAGMA busy_timeout = 5000;
     -- The number of the newest copy ever written for a key. Kept when the copies are deleted, so a device that was
     -- away meets a conflict instead of quietly starting again from 1.
-    CREATE TABLE IF NOT EXISTS heads (identity_key TEXT PRIMARY KEY, n INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS heads (identity_key TEXT PRIMARY KEY, n INTEGER NOT NULL, since INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS copies (
       identity_key TEXT NOT NULL, n INTEGER NOT NULL, at INTEGER NOT NULL, size INTEGER NOT NULL,
       shrunk INTEGER NOT NULL DEFAULT 0, bundle TEXT NOT NULL,
@@ -121,8 +124,8 @@ export function openBackupStore(file, { budget = BYTES_PER_KEY } = {}) {
     seen: q('SELECT 1 AS y FROM nonces WHERE identity_key = ? AND nonce = ?'),
     count: q('SELECT COUNT(*) AS n FROM nonces WHERE identity_key = ?'),
     nonce: q('INSERT INTO nonces (identity_key, nonce, expires_at) VALUES (?, ?, ?)'),
-    head: q('SELECT n FROM heads WHERE identity_key = ?'),
-    setHead: q('INSERT INTO heads (identity_key, n) VALUES (?1, ?2) ON CONFLICT(identity_key) DO UPDATE SET n = ?2'),
+    head: q('SELECT n, since FROM heads WHERE identity_key = ?'),
+    setHead: q('INSERT INTO heads (identity_key, n, since) VALUES (?1, ?2, ?3) ON CONFLICT(identity_key) DO UPDATE SET n = ?2'),
     list: q('SELECT n, at, size, shrunk FROM copies WHERE identity_key = ? ORDER BY n DESC'),
     get: q('SELECT n, at, size, bundle FROM copies WHERE identity_key = ? AND n = ?'),
     add: q('INSERT INTO copies (identity_key, n, at, size, shrunk, bundle) VALUES (?, ?, ?, ?, ?, ?)'),
@@ -156,9 +159,9 @@ export function openBackupStore(file, { budget = BYTES_PER_KEY } = {}) {
       const prev = sql.list.all(key)[0];
       // The wallet says when its copy shrank; a copy under half the size of the last one counts even if it didn't.
       sql.add.run(key, n + 1, now, size, shrunk || (prev && size * 2 < prev.size) ? 1 : 0, bundle);
-      sql.setHead.run(key, n + 1);
+      sql.setHead.run(key, n + 1, now);
       const all = sql.list.all(key);
-      const keep = copiesToKeep(all, now, budget);
+      const keep = copiesToKeep(all, now, now - sql.head.get(key).since < NEW_KEY_MS ? Math.min(budget, BYTES_NEW_KEY) : budget);
       for (const c of all) if (!keep.has(c.n)) sql.drop.run(key, c.n);
       return { saved: true, n: n + 1 };
     }),
@@ -175,7 +178,7 @@ export function openBackupStore(file, { budget = BYTES_PER_KEY } = {}) {
 
 /**
  * makeWalletBackup({ store, origin, now, roomFor }) -> handle(body) -> [status, json].
- * roomFor(bytes): false when the server is short of disk; then only `put` is refused, so copies can always be read.
+ * roomFor(bytes, isNew): false when the server is short of disk; then only `put` is refused, so copies can always be read.
  */
 export function makeWalletBackup({ store, origin, now = () => Date.now(), roomFor = () => true }) {
   return async function handle(body) {
@@ -199,7 +202,7 @@ export function makeWalletBackup({ store, origin, now = () => Date.now(), roomFo
     if (used !== 'ok') return [401, { error: 'replay' }];
 
     if (b.op === 'put') {
-      if (!(await roomFor(p.bundle.length))) return [503, { error: 'full' }];
+      if (!(await roomFor(Buffer.byteLength(p.bundle, 'utf8'), store.head(key) === 0))) return [503, { error: 'full' }];
       const r = store.put(key, p.expect, p.bundle, p.shrunk === true, t);
       return r.saved ? [200, { n: r.n }] : [409, { error: 'conflict', n: r.n }];
     }

@@ -65,14 +65,15 @@ console.log('signed requests');
 {
   let clock = T0;
   const store = openBackupStore(join(dir, 'unit.db'));
-  let room = true;
-  const handle = makeWalletBackup({ store, origin: ORIGIN, now: () => clock, roomFor: () => room });
+  let room = true, asked;
+  const handle = makeWalletBackup({ store, origin: ORIGIN, now: () => clock, roomFor: (...x) => { asked = x; return room; } });
   const a = await person(), b = await person();
   const ask = async (who, op, payload = {}, o = {}) => handle(await signed(who, op, payload, { at: clock, ...o }));
 
   is(await ask(a, 'head'), [200, { n: 0, at: null, size: 0 }], 'no copy yet');
   is(await ask(a, 'get'), [200, { n: 0, at: null, size: 0, bundle: null }], 'nothing to get');
   is(await ask(a, 'put', { expect: 0, bundle: 'one' }), [200, { n: 1 }], 'the first copy is number 1');
+  is(asked, [3, true], 'a first copy is counted as a new wallet');
   is(await ask(a, 'put', { expect: 0, bundle: 'other' }), [409, { error: 'conflict', n: 1 }], 'a device that had not seen it meets a conflict');
   is((await ask(a, 'get'))[1], { n: 1, at: T0, size: 3, bundle: 'one' }, 'and changed nothing');
   is(await ask(a, 'put', { expect: 5, bundle: 'x' }), [409, { error: 'conflict', n: 1 }], 'a number from the future is a conflict too');
@@ -122,6 +123,13 @@ console.log('signed requests');
   is((await ask(b, 'head'))[0], 200, 'another wallet is not held up');
   clock += NONCE_KEEP_MS + 1;
   is((await ask(c, 'head'))[0], 200, 'and it passes');
+  const d = await person(), four = 'é'.repeat(MAX_BUNDLE / 2);
+  for (let i = 0; i < 5; i++) await ask(d, 'put', { expect: i, bundle: four });
+  is(asked, [MAX_BUNDLE, false], 'real bytes are counted, not letters');
+  is((await ask(d, 'list'))[1].copies.map((x) => x.n), [5, 4, 3], 'a new wallet keeps 12 MB in its first week');
+  clock += 7 * D;
+  for (let i = 5; i < 9; i++) await ask(d, 'put', { expect: i, bundle: four });
+  is((await ask(d, 'list'))[1].copies.map((x) => x.n), [9, 8, 7, 6, 5], 'and more after that');
   store.close();
   const re = openBackupStore(join(dir, 'unit.db'));
   is(re.head(a.key), 6, 'still there after a restart');
@@ -169,14 +177,20 @@ async function serve(port, extra) {
   is((await ask('put', { expect: 4, bundle }, { 'x-forwarded-for': '5.6.7.8, 9.9.9.9' }))[0], 200, 'the second large one from there');
   is((await ask('put', { expect: 5, bundle }, { 'x-forwarded-for': '7.7.7.7, 9.9.9.9' }))[0], 429, 'too much from one address, whatever it claims to be');
   is((await ask('get', {}, { 'x-forwarded-for': '9.9.9.9' }))[0], 200, 'which can still read');
+  const v6 = [];
+  for (const a of ['2001:db8:1:2::1', '2001:db8:1:2:aaaa::2', '2001:0db8:1:2:3:4:5:6', '2001:db8:1:3::1']) {
+    const n = (await ask('head'))[1].n;
+    v6.push((await ask('put', { expect: n, bundle }, { 'x-forwarded-for': a }))[0]);
+  }
+  is(v6, [200, 200, 429, 200], 'one IPv6 household counts as one address, its neighbour does not');
   ok(![who.key, 'SEALED'].some((x) => on.log().includes(x)), 'nothing about the wallet in the log');
 
   const snap = join(dir, 'snap.db'), db = join(dir, '8812', 'wallet-backup.db'), run = () => spawnSync(process.execPath, [join(here, '../scripts/wallet-backup-snapshot.mjs'), db, snap], { encoding: 'utf8' });
   const one = run();
-  ok(one.status === 0 && /^ok, 5 sealed/m.test(one.stdout), `a snapshot while it runs: ${one.stdout.trim()}${one.stderr.replace(/.*ExperimentalWarning[^]*/, '')}`);
+  ok(one.status === 0 && /^ok, \d+ sealed/m.test(one.stdout), `a snapshot while it runs: ${one.stdout.trim()}${one.stderr.replace(/.*ExperimentalWarning[^]*/, '')}`);
   ok(run().status === 2, 'it never writes over a file');
   const s = openBackupStore(snap);
-  ok(s.get(who.key, 1).bundle === bundle, 'the snapshot opens and holds the copy');
+  ok(s.get(who.key, s.head(who.key)).bundle === bundle, 'the snapshot opens and holds the copy');
   s.close();
   await ask('delete');
   ok(![db, `${db}-wal`].some((f) => existsSync(f) && readFileSync(f).includes('SEALED-AAAA')), 'deleted copies are wiped from the database and its journal');

@@ -576,6 +576,14 @@ route('POST', /^\/v1\/s\/([\w-]+)\/report$/, async (req, _o, [id]) => {
 
 // Automatic wallet backup (src/wallet-backup.js). Authority is the signature on each request, never a cookie or an
 // origin, so any origin may call it: the extension, the web wallets and the phone apps all have their own.
+/** One IPv6 customer holds a whole /64, so count that as one address. */
+const network = (a) => {
+  if (!a.includes(':') || /^::ffff:[\d.]+$/i.test(a)) return a;
+  const [head, tail] = a.split('::');
+  const h = head ? head.split(':') : [], t = tail ? tail.split(':') : [];
+  const all = tail === undefined ? h : [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t];
+  return all.slice(0, 4).map((x) => parseInt(x, 16).toString(16)).join(':');
+};
 const BACKUP_MIN_FREE = Number(env.WALLET_BACKUP_MIN_FREE_BYTES || 4 * GiB);
 const BACKUP_MAX = Number(env.WALLET_BACKUP_MAX_BYTES || 8 * GiB);
 const BACKUP_PER_IP = Number(env.WALLET_BACKUP_BYTES_PER_IP_HOUR || 512 * 1024 * 1024);
@@ -584,21 +592,22 @@ const backupStore = env.WALLET_BACKUP_ENABLED === '1' ? openBackupStore(join(DAT
 const walletBackup = backupStore && makeWalletBackup({
   store: backupStore,
   origin: BACKUP_ORIGIN,
-  roomFor: async (bytes) => {
+  // The last quarter is only for wallets that already have copies, so new ones can never stop theirs.
+  roomFor: async (bytes, isNew) => {
     const d = await statfs(DATA);
-    const ok = d.bavail * d.bsize - bytes > BACKUP_MIN_FREE && backupStore.bytes() + bytes < BACKUP_MAX;
-    if (!ok) console.error('[bdrivex] wallet backup: no room for new copies');
+    const ok = d.bavail * d.bsize - bytes > BACKUP_MIN_FREE && backupStore.bytes() + bytes < BACKUP_MAX * (isNew ? 0.75 : 1);
+    if (!ok) console.error(`[bdrivex] wallet backup: no room for ${isNew ? 'new wallets' : 'new copies'}`);
     return ok;
   },
 });
 route('POST', /^\/v1\/wallet-backup$/, async (req) => {
   if (!walletBackup) return [503, { error: 'not-available' }];
   // Per address, and generous: a phone network or an office can put thousands of people behind one.
-  if (bump(`backup|ip|${ip(req)}`, 60_000) > 1200) return [429, { error: 'rate-limited' }, { 'retry-after': '60' }];
+  if (bump(`backup|ip|${network(ip(req))}`, 60_000) > 1200) return [429, { error: 'rate-limited' }, { 'retry-after': '60' }];
   if (Number(req.headers['content-length']) > BACKUP_BODY) return [413, { error: 'too-big' }];
   const body = await readJson(req, BACKUP_BODY);
   // Copies sent from one address, so nobody can fill the store with wallets made for it. Reads never count.
-  if (body?.op === 'put' && bump(`backup-bytes|${ip(req)}`, 3600_000, String(body.payload ?? '').length) > BACKUP_PER_IP)
+  if (body?.op === 'put' && bump(`backup-bytes|${network(ip(req))}`, 3600_000, Buffer.byteLength(String(body.payload ?? ''))) > BACKUP_PER_IP)
     return [429, { error: 'rate-limited' }, { 'retry-after': '3600' }];
   return walletBackup(body);
 }, { public: true });
