@@ -32,6 +32,9 @@
 //     [2,'bdrivex share'], key ID '<hash>.<link id>'). The server never has the file key. Make the link first
 //     (POST with recipient), then wrap with its id and PUT the wrap.
 //
+//   POST   /v1/wallet-backup       signed by the wallet, no session: sealed copies of its address book and settings.
+//                                  Off unless WALLET_BACKUP_ENABLED=1. See src/wallet-backup.js
+//
 // Auth: Authorization: Bearer <token> from /v1/auth/verify: a 7-day session signed with SESSION_SECRET, carrying
 // aud (the site it was signed for), sid (for revoking one) and gen (bumped by sign-out-everywhere).
 // A wallet that isn't admitted (SIGNUP=invite) but is the recipient of a live link gets a recipient session instead:
@@ -42,11 +45,13 @@ import { createServer } from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream, createWriteStream, mkdirSync } from 'node:fs';
 import { open, rename, rm, stat, truncate } from 'node:fs/promises';
+import { statfs } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import { createChallenge, signSession, verifySession, verifySignIn } from '@bwalletx/connect/server';
 import { openDb } from './db.js';
+import { makeWalletBackup, openBackupStore, MAX_BODY as BACKUP_BODY, PATH as BACKUP_PATH } from './wallet-backup.js';
 
 const env = process.env;
 const PROD = env.NODE_ENV === 'production';
@@ -154,14 +159,15 @@ async function readJson(req, limit = 64 * 1024) {
   try { return JSON.parse(Buffer.concat(parts).toString('utf8') || '{}'); } catch { fail(400, 'Bad JSON.'); }
 }
 
-const ip = (req) => (TRUST_PROXY && String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket.remoteAddress || '?';
+// nginx adds the caller's address at the END of x-forwarded-for; anything before it is whatever the caller sent.
+const ip = (req) => (TRUST_PROXY && String(req.headers['x-forwarded-for'] || '').split(',').at(-1).trim()) || req.socket.remoteAddress || '?';
 // Fixed-window counters in memory (one process). limit() counts requests per IP and, when given, per identity too;
 // spend() counts bytes against a daily allowance.
 const windows = new Map();
 function bump(k, perMs, by = 1) {
   const t = now();
   let w = windows.get(k);
-  if (!w || t - w.start > perMs) windows.set(k, (w = { start: t, n: 0 }));
+  if (!w || t - w.start > perMs) windows.set(k, (w = { start: t, n: 0, perMs }));
   w.n += by;
   return w.n;
 }
@@ -568,6 +574,96 @@ route('POST', /^\/v1\/s\/([\w-]+)\/report$/, async (req, _o, [id]) => {
   return [204, null];
 }, { public: true });
 
+// Automatic wallet backup (src/wallet-backup.js). Authority is the signature on each request, never a cookie or an
+// origin, so any origin may call it: the extension, the web wallets and the phone apps all have their own.
+/** One IPv6 customer holds a whole /64, so count that as one address. */
+const network = (a) => {
+  if (!a.includes(':') || /^::ffff:[\d.]+$/i.test(a)) return a;
+  const [head, tail] = a.split('::');
+  const h = head ? head.split(':') : [], t = tail ? tail.split(':') : [];
+  const all = tail === undefined ? h : [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t];
+  return all.slice(0, 4).map((x) => parseInt(x, 16).toString(16)).join(':');
+};
+const BACKUP_MIN_FREE = Number(env.WALLET_BACKUP_MIN_FREE_BYTES || 4 * GiB);
+const BACKUP_MAX = Number(env.WALLET_BACKUP_MAX_BYTES || 8 * GiB);
+const BACKUP_PER_IP = Number(env.WALLET_BACKUP_BYTES_PER_IP_HOUR || 512 * 1024 * 1024);
+const BACKUP_PER_IP_DAY = Number(env.WALLET_BACKUP_BYTES_PER_IP_DAY || 2 * GiB);
+const BACKUP_ORIGIN = (env.WALLET_BACKUP_ORIGIN || (PROD ? 'https://files.bdrivex.com' : `http://127.0.0.1:${PORT}`)).replace(/\/$/, '');
+const backupStore = env.WALLET_BACKUP_ENABLED === '1' ? openBackupStore(join(DATA, 'wallet-backup.db')) : null;
+const walletBackup = backupStore && makeWalletBackup({
+  store: backupStore,
+  origin: BACKUP_ORIGIN,
+  // The last quarter is only for wallets here for a week or more, so new ones can never crowd them out. Past the limits
+  // a wallet still saves inside what it already has (src/wallet-backup.js put).
+  roomFor: async (bytes, isNew) => {
+    const d = await statfs(DATA);
+    const free = d.bavail * d.bsize - bytes, used = backupStore.bytes() + bytes;
+    const room = free > BACKUP_MIN_FREE && used < BACKUP_MAX * (isNew ? 0.75 : 1) ? 'ok' : free > BACKUP_MIN_FREE / 2 && used < BACKUP_MAX * (isNew ? 1 : 1.25) ? 'tight' : 'none';
+    if ((room !== 'ok' || used > BACKUP_MAX * 0.6) && bump('backup|warned', 3600_000) === 1)
+      console.error(`[bdrivex] wallet backup: ${Math.round((used / BACKUP_MAX) * 100)}% full, ${Math.round(free / GiB)} GB of disk free (${room})`);
+    return room;
+  },
+});
+if (backupStore) setInterval(() => backupStore.tidy(), Number(env.WALLET_BACKUP_TIDY_MS || 60_000)).unref();
+
+// Bodies are held in memory until they are checked. What counts is the bytes held, not the number of requests, so
+// requests that send nothing can't use up the places of those that do. None may stop sending, or take for ever.
+const BACKUP_HELD = 256 * 1024 * 1024, BACKUP_HELD_PER_IP = 64 * 1024 * 1024;
+const BACKUP_BODY_MS = Number(env.WALLET_BACKUP_BODY_MS || 120_000), BACKUP_IDLE_MS = Number(env.WALLET_BACKUP_IDLE_MS || 15_000);
+const heldBy = new Map();
+let heldAll = 0;
+const BLOCK = 64 * 1024;
+/**
+ * The parsed body, or null when too much is being held already. Pieces are copied into blocks and the blocks are what
+ * is counted, one from the start, so neither many tiny pieces nor many idle requests cost more than the count says.
+ */
+async function backupBody(req, from) {
+  const blocks = [];
+  let n = 0;
+  const grow = () => {
+    if (heldAll + BLOCK > BACKUP_HELD || (heldBy.get(from) ?? 0) + BLOCK > BACKUP_HELD_PER_IP) return false;
+    heldAll += BLOCK; heldBy.set(from, (heldBy.get(from) ?? 0) + BLOCK);
+    blocks.push(Buffer.allocUnsafeSlow(BLOCK));
+    return true;
+  };
+  if (!grow()) return null;
+  const late = setTimeout(() => req.destroy(), BACKUP_BODY_MS), idle = setTimeout(() => req.destroy(), BACKUP_IDLE_MS);
+  try {
+    for await (const c of req) {
+      idle.refresh();
+      if (n + c.length > BACKUP_BODY) fail(413, 'too-big');
+      for (let at = 0; at < c.length;) {
+        const used = n - (blocks.length - 1) * BLOCK;
+        if (used === BLOCK) { if (!grow()) return null; continue; }
+        const k = c.copy(blocks.at(-1), used, at);
+        at += k; n += k;
+      }
+    }
+    try { return JSON.parse(Buffer.concat(blocks, n).toString('utf8')) ?? {}; } catch { return fail(400, 'bad-request'); }
+  } finally {
+    clearTimeout(late); clearTimeout(idle);
+    heldAll -= blocks.length * BLOCK;
+    const left = heldBy.get(from) - blocks.length * BLOCK;
+    if (left > 0) heldBy.set(from, left); else heldBy.delete(from);
+  }
+}
+route('POST', /^\/v1\/wallet-backup$/, async (req) => {
+  if (!walletBackup) return [503, { error: 'not-available' }];
+  const from = network(ip(req)), wait = (s) => [429, { error: 'rate-limited' }, { 'retry-after': String(s) }];
+  // Per address, and generous: a phone network or an office can put thousands of people behind one.
+  if (bump(`backup|ip|${from}`, 60_000) > 1200) return wait(60);
+  if (Number(req.headers['content-length']) > BACKUP_BODY) return [413, { error: 'too-big' }];
+  const body = await backupBody(req, from);
+  if (!body) return wait(5);
+  // Copies sent from one address, so nobody can fill the store with wallets made for it. Reads never count.
+  if (body.op === 'put') {
+    const bytes = Buffer.byteLength(String(body.payload ?? ''));
+    if (bump(`backup-bytes|${from}`, 3600_000, bytes) > BACKUP_PER_IP) return wait(3600);
+    if (bump(`backup-bytes-day|${from}`, 86400_000, bytes) > BACKUP_PER_IP_DAY) return wait(3600);
+  }
+  return walletBackup(body);
+}, { public: true });
+
 route('GET', /^\/health$/, async () => [200, { ok: true }], { public: true });
 
 // ---------- server
@@ -575,7 +671,7 @@ route('GET', /^\/health$/, async () => [200, { ok: true }], { public: true });
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const path = url.pathname;
-  const isPublic = path.startsWith('/v1/s/') || path === '/health';
+  const isPublic = path.startsWith('/v1/s/') || path === '/health' || path === BACKUP_PATH;
   cors(req, res, isPublic);
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
@@ -616,7 +712,8 @@ setInterval(async () => {
     await rm(tmpPath(id), { force: true });
   }
   S.sessions.prune.run(now());
-  windows.clear();
+  const t = now();
+  for (const [k, w] of windows) if (t - w.start > w.perMs) windows.delete(k); // daily counts last their day
 }, 3600_000).unref();
 
 export { server };

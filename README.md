@@ -118,6 +118,32 @@ A link can be bound to one wallet. Its URL has no `#k`: the file key travels wra
   a recipient who isn't invited can then no longer sign in.
 - `makeLink`, `openBoundLink`, `wrapForRecipient` and `unwrapFromSender` in `bdrivex-site/js/bdx-client.js` do this.
 
+## Automatic wallet backup
+
+`POST /v1/wallet-backup` keeps sealed copies of what a bWalletX holds besides money: the address book, notes, settings.
+The wallet seals each copy on the device; this server only has ciphertext. Requests, exact signed text and answers are
+at the top of `src/wallet-backup.js`. It is off (503) unless `WALLET_BACKUP_ENABLED=1`.
+
+- **Where**: `DATA_DIR/wallet-backup.db`, its own SQLite file. It is not in anyone's file list or quota, and the file
+  delete, orphan and mirror code can't reach it. So it needs its **own** off-site copy: `node scripts/wallet-backup-snapshot.mjs
+  <DATA_DIR>/wallet-backup.db <new file>` writes a consistent one while the server runs. Never copy the live file by hand.
+- **Kept**: the newest always; a copy that was followed by one about half its size or less, for 90 days (at most 10, the
+  largest first); the last of each day for 30 days and of each month for 12; everything from the last 24 hours, at most
+  48. At most 96 MB a wallet, starting at 12 MB and growing by 12 MB a week.
+- **Deleting** raises the number, so every other device meets a conflict, reads `deleted: true` and must stop until the
+  person turns the backup on again. Off-site snapshots keep deleted copies until they expire.
+- **Limits**: 4 MB a copy, 120 signed requests a wallet per 11 minutes; from one address 512 MB an hour and 2 GB a day
+  (`WALLET_BACKUP_BYTES_PER_IP_HOUR`, `_DAY`), 64 MB of unfinished requests at once.
+- **Full**: `WALLET_BACKUP_MAX_BYTES` (8 GB; the last quarter only for wallets here for a week or more) and
+  `WALLET_BACKUP_MIN_FREE_BYTES` (4 GB of disk left alone). Past them a wallet still saves inside what it has, or 256 KB;
+  its older copies make way. From 60% the log says `wallet backup: N% full` once an hour. A 64 KB backup with its whole
+  history is about 8 MB, so 8 GB is roughly 1,000 active wallets.
+- **nginx, before switching it on**: this address must collect the whole request first, so slow or stalled ones never
+  reach the server (the rest of the site streams uploads, so it stays off there):
+  `location = /v1/wallet-backup { proxy_request_buffering on; client_max_body_size 5m; client_body_timeout 15s; … }`
+  with the same proxy headers as `location /`.
+- `WALLET_BACKUP_ORIGIN` is the address wallets sign for (default `https://files.bdrivex.com` in production).
+
 ## Licence
 
 Open BSV License version 4. See `LICENSE`.
