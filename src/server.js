@@ -62,7 +62,7 @@ const DATA = env.DATA_DIR || join(process.cwd(), 'data');
 // bDriveX user, so every b*X site can sign them in here. Each token still works only on the site it was signed for.
 // Exact domains only: other people own look-alike names (b3dx.com, bcorpx.com), and a site on this list can read and
 // change the user's files (ciphertext only; file keys stay wrapped by the wallet). Add new b*X sites here.
-const BX_SITES = ['bdrivex.com', 'brecordx.com', 'bwalletx.com', 'web.bwalletx.com', 'bchatx.com', 'bmusicx.com',
+const BX_SITES = ['bdrivex.com', 'app.bdrivex.com', 'brecordx.com', 'bwalletx.com', 'web.bwalletx.com', 'bchatx.com', 'bmusicx.com',
   'bmoviesx.com', 'bvideox.com', 'bwriterx.com', 'bvaultx.com', 'bpicsx.com', 'bjobsx.com', 'bsharesx.com', 'bcalx.com',
   'bmailx.com', 'bstorex.com', 'bmarketx.com', 'bsvex.com', 'bmodelx.com', 'badvertisingx.com'];
 const BX_ORIGINS = BX_SITES.flatMap((d) => (d.split('.').length > 2 ? [`https://${d}`] : [`https://${d}`, `https://www.${d}`]));
