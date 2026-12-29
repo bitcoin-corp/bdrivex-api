@@ -32,6 +32,9 @@
 //     [2,'bdrivex share'], key ID '<hash>.<link id>'). The server never has the file key. Make the link first
 //     (POST with recipient), then wrap with its id and PUT the wrap.
 //
+//   POST   /v1/wallet-backup       signed by the wallet, no session: sealed copies of its address book and settings.
+//                                  Off unless WALLET_BACKUP_ENABLED=1. See src/wallet-backup.js
+//
 // Auth: Authorization: Bearer <token> from /v1/auth/verify: a 7-day session signed with SESSION_SECRET, carrying
 // aud (the site it was signed for), sid (for revoking one) and gen (bumped by sign-out-everywhere).
 // A wallet that isn't admitted (SIGNUP=invite) but is the recipient of a live link gets a recipient session instead:
@@ -42,11 +45,13 @@ import { createServer } from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createReadStream, createWriteStream, mkdirSync } from 'node:fs';
 import { open, rename, rm, stat, truncate } from 'node:fs/promises';
+import { statfs } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import { createChallenge, signSession, verifySession, verifySignIn } from '@bwalletx/connect/server';
 import { openDb } from './db.js';
+import { makeWalletBackup, openBackupStore, MAX_BODY as BACKUP_BODY, PATH as BACKUP_PATH } from './wallet-backup.js';
 
 const env = process.env;
 const PROD = env.NODE_ENV === 'production';
@@ -154,7 +159,8 @@ async function readJson(req, limit = 64 * 1024) {
   try { return JSON.parse(Buffer.concat(parts).toString('utf8') || '{}'); } catch { fail(400, 'Bad JSON.'); }
 }
 
-const ip = (req) => (TRUST_PROXY && String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()) || req.socket.remoteAddress || '?';
+// nginx adds the caller's address at the END of x-forwarded-for; anything before it is whatever the caller sent.
+const ip = (req) => (TRUST_PROXY && String(req.headers['x-forwarded-for'] || '').split(',').at(-1).trim()) || req.socket.remoteAddress || '?';
 // Fixed-window counters in memory (one process). limit() counts requests per IP and, when given, per identity too;
 // spend() counts bytes against a daily allowance.
 const windows = new Map();
@@ -568,6 +574,35 @@ route('POST', /^\/v1\/s\/([\w-]+)\/report$/, async (req, _o, [id]) => {
   return [204, null];
 }, { public: true });
 
+// Automatic wallet backup (src/wallet-backup.js). Authority is the signature on each request, never a cookie or an
+// origin, so any origin may call it: the extension, the web wallets and the phone apps all have their own.
+const BACKUP_MIN_FREE = Number(env.WALLET_BACKUP_MIN_FREE_BYTES || 4 * GiB);
+const BACKUP_MAX = Number(env.WALLET_BACKUP_MAX_BYTES || 8 * GiB);
+const BACKUP_PER_IP = Number(env.WALLET_BACKUP_BYTES_PER_IP_HOUR || 512 * 1024 * 1024);
+const BACKUP_ORIGIN = (env.WALLET_BACKUP_ORIGIN || (PROD ? 'https://files.bdrivex.com' : `http://127.0.0.1:${PORT}`)).replace(/\/$/, '');
+const backupStore = env.WALLET_BACKUP_ENABLED === '1' ? openBackupStore(join(DATA, 'wallet-backup.db')) : null;
+const walletBackup = backupStore && makeWalletBackup({
+  store: backupStore,
+  origin: BACKUP_ORIGIN,
+  roomFor: async (bytes) => {
+    const d = await statfs(DATA);
+    const ok = d.bavail * d.bsize - bytes > BACKUP_MIN_FREE && backupStore.bytes() + bytes < BACKUP_MAX;
+    if (!ok) console.error('[bdrivex] wallet backup: no room for new copies');
+    return ok;
+  },
+});
+route('POST', /^\/v1\/wallet-backup$/, async (req) => {
+  if (!walletBackup) return [503, { error: 'not-available' }];
+  // Per address, and generous: a phone network or an office can put thousands of people behind one.
+  if (bump(`backup|ip|${ip(req)}`, 60_000) > 1200) return [429, { error: 'rate-limited' }, { 'retry-after': '60' }];
+  if (Number(req.headers['content-length']) > BACKUP_BODY) return [413, { error: 'too-big' }];
+  const body = await readJson(req, BACKUP_BODY);
+  // Copies sent from one address, so nobody can fill the store with wallets made for it. Reads never count.
+  if (body?.op === 'put' && bump(`backup-bytes|${ip(req)}`, 3600_000, String(body.payload ?? '').length) > BACKUP_PER_IP)
+    return [429, { error: 'rate-limited' }, { 'retry-after': '3600' }];
+  return walletBackup(body);
+}, { public: true });
+
 route('GET', /^\/health$/, async () => [200, { ok: true }], { public: true });
 
 // ---------- server
@@ -575,7 +610,7 @@ route('GET', /^\/health$/, async () => [200, { ok: true }], { public: true });
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const path = url.pathname;
-  const isPublic = path.startsWith('/v1/s/') || path === '/health';
+  const isPublic = path.startsWith('/v1/s/') || path === '/health' || path === BACKUP_PATH;
   cors(req, res, isPublic);
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {

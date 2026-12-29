@@ -118,6 +118,22 @@ A link can be bound to one wallet. Its URL has no `#k`: the file key travels wra
   a recipient who isn't invited can then no longer sign in.
 - `makeLink`, `openBoundLink`, `wrapForRecipient` and `unwrapFromSender` in `bdrivex-site/js/bdx-client.js` do this.
 
+## Automatic wallet backup
+
+`POST /v1/wallet-backup` keeps sealed copies of what a bWalletX holds besides money: the address book, notes, settings.
+The wallet seals each copy on the device; this server only has ciphertext. Requests, exact signed text and answers are
+at the top of `src/wallet-backup.js`. It is off (503) unless `WALLET_BACKUP_ENABLED=1`.
+
+- **Where**: `DATA_DIR/wallet-backup.db`, its own SQLite file. It is not in anyone's file list or quota, and the file
+  delete, orphan and mirror code can't reach it. So it needs its **own** off-site copy: `node scripts/wallet-backup-snapshot.mjs
+  <DATA_DIR>/wallet-backup.db <new file>` writes a consistent one while the server runs. Never copy the live file by hand.
+- **Kept**: the newest always; the last copy before one that shrank, 90 days; the last of each day for 30 days and of
+  each month for 12; everything from the last 24 hours, at most 48. At most 96 MB a wallet.
+- **Limits**: 4 MB a copy, 120 signed requests a wallet per 11 minutes. `WALLET_BACKUP_BYTES_PER_IP_HOUR` (512 MB),
+  `WALLET_BACKUP_MAX_BYTES` (8 GB in all) and `WALLET_BACKUP_MIN_FREE_BYTES` (4 GB of disk left alone). Past the last
+  two, new copies get 503 `full`; reading always works. Watch the log for `wallet backup: no room`.
+- `WALLET_BACKUP_ORIGIN` is the address wallets sign for (default `https://files.bdrivex.com` in production).
+
 ## Licence
 
 Open BSV License version 4. See `LICENSE`.
