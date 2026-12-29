@@ -598,7 +598,7 @@ const walletBackup = backupStore && makeWalletBackup({
   roomFor: async (bytes, isNew) => {
     const d = await statfs(DATA);
     const free = d.bavail * d.bsize - bytes, used = backupStore.bytes() + bytes;
-    const room = free > BACKUP_MIN_FREE && used < BACKUP_MAX * (isNew ? 0.75 : 1) ? 'ok' : free > BACKUP_MIN_FREE / 2 && used < BACKUP_MAX * 1.25 ? 'tight' : 'none';
+    const room = free > BACKUP_MIN_FREE && used < BACKUP_MAX * (isNew ? 0.75 : 1) ? 'ok' : free > BACKUP_MIN_FREE / 2 && used < BACKUP_MAX * (isNew ? 1 : 1.25) ? 'tight' : 'none';
     if ((room !== 'ok' || used > BACKUP_MAX * 0.6) && bump('backup|warned', 3600_000) === 1)
       console.error(`[bdrivex] wallet backup: ${Math.round((used / BACKUP_MAX) * 100)}% full, ${Math.round(free / GiB)} GB of disk free (${room})`);
     return room;
@@ -606,20 +606,32 @@ const walletBackup = backupStore && makeWalletBackup({
 });
 if (backupStore) setInterval(() => backupStore.tidy(), Number(env.WALLET_BACKUP_TIDY_MS || 60_000)).unref();
 
-// Bodies are held in memory until they are checked, so only so many at once, and none may dawdle.
-const BACKUP_AT_ONCE = 64, BACKUP_AT_ONCE_PER_IP = 12, BACKUP_BODY_MS = Number(env.WALLET_BACKUP_BODY_MS || 120_000);
-const reading = new Map();
-let readingAll = 0;
+// Bodies are held in memory until they are checked. What counts is the bytes held, not the number of requests, so
+// requests that send nothing can't use up the places of those that do. None may stop sending, or take for ever.
+const BACKUP_HELD = 256 * 1024 * 1024, BACKUP_HELD_PER_IP = 64 * 1024 * 1024;
+const BACKUP_BODY_MS = Number(env.WALLET_BACKUP_BODY_MS || 120_000), BACKUP_IDLE_MS = Number(env.WALLET_BACKUP_IDLE_MS || 15_000);
+const heldBy = new Map();
+let heldAll = 0;
+/** The parsed body, or null when too much is being held already. */
 async function backupBody(req, from) {
-  const mine = reading.get(from) ?? 0;
-  if (readingAll >= BACKUP_AT_ONCE || mine >= BACKUP_AT_ONCE_PER_IP) return null;
-  readingAll++; reading.set(from, mine + 1);
+  const parts = [];
+  let n = 0;
   const late = setTimeout(() => req.destroy(), BACKUP_BODY_MS);
-  try { return await readJson(req, BACKUP_BODY); }
-  finally {
-    clearTimeout(late); readingAll--;
-    const left = reading.get(from) - 1;
-    if (left) reading.set(from, left); else reading.delete(from);
+  const idle = setTimeout(() => req.destroy(), BACKUP_IDLE_MS);
+  try {
+    for await (const c of req) {
+      idle.refresh();
+      n += c.length; heldAll += c.length; heldBy.set(from, (heldBy.get(from) ?? 0) + c.length);
+      if (n > BACKUP_BODY) fail(413, 'too-big');
+      if (heldAll > BACKUP_HELD || heldBy.get(from) > BACKUP_HELD_PER_IP) return null;
+      parts.push(c);
+    }
+    try { return JSON.parse(Buffer.concat(parts).toString('utf8')) ?? {}; } catch { return fail(400, 'bad-request'); }
+  } finally {
+    clearTimeout(late); clearTimeout(idle);
+    heldAll -= n;
+    const left = heldBy.get(from) - n;
+    if (left > 0) heldBy.set(from, left); else heldBy.delete(from);
   }
 }
 route('POST', /^\/v1\/wallet-backup$/, async (req) => {

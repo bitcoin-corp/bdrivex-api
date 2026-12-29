@@ -184,7 +184,7 @@ async function serve(port, extra) {
   is([r.status, await r.json()], [503, { error: 'not-available' }], 'off unless switched on');
   ok(!existsSync(join(dir, '8811', 'wallet-backup.db')), 'and no database is made');
 
-  const on = await serve(8812, { WALLET_BACKUP_ENABLED: '1', WALLET_BACKUP_MIN_FREE_BYTES: '1', WALLET_BACKUP_TIDY_MS: '100', WALLET_BACKUP_BODY_MS: '900', WALLET_BACKUP_BYTES_PER_IP_HOUR: String(9 * 2 ** 20) });
+  const on = await serve(8812, { WALLET_BACKUP_ENABLED: '1', WALLET_BACKUP_MIN_FREE_BYTES: '1', WALLET_BACKUP_TIDY_MS: '100', WALLET_BACKUP_IDLE_MS: '900', WALLET_BACKUP_BYTES_PER_IP_HOUR: String(9 * 2 ** 20) });
   const ask = async (op, payload = {}, h) => { const x = await on.post(await signed(who, op, payload, { at: Date.now(), origin: on.base }), h); return [x.status, await x.json(), x.headers]; };
   const bundle = JSON.stringify({ kind: 'bwallet-backup', ct: 'SEALED-' + 'A'.repeat(3_900_000) });
   const put = await ask('put', { expect: 0, bundle });
@@ -230,9 +230,14 @@ async function serve(port, extra) {
   await new Promise((r) => setTimeout(r, 500));
   ok(![db, `${db}-wal`].some((f) => existsSync(f) && readFileSync(f).includes('SEALED-AAAA')), 'deleted copies are wiped from the database and its journal');
 
-  const slow = [...Array(14)].map(() => { const q = request(on.base + '/v1/wallet-backup', { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': 1000, 'x-forwarded-for': '6.6.6.6' } }); const p = new Promise((r) => { q.on('response', (x) => r(x.statusCode)); q.on('error', () => r('cut')); }); q.write('{'); return p; });
-  const ends = await Promise.all(slow);
-  is([ends.filter((x) => x === 429).length, ends.filter((x) => x === 'cut').length], [2, 12], 'unfinished requests: 12 at once from one address, and cut off in time');
+  // Requests that start and then send nothing: cut off, and nobody else waits for them.
+  const send = (from, body, end) => { const q = request(on.base + '/v1/wallet-backup', { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': 4_200_000, 'x-forwarded-for': from } }); const p = new Promise((r) => { q.on('response', (x) => { x.resume(); r(x.statusCode); }); q.on('error', () => r('cut')); }); q.write(body); if (end) q.end(); return p; };
+  const slow = [...Array(100)].map(() => send('6.6.6.6', '{'));
+  await new Promise((r) => setTimeout(r, 100));
+  is((await ask('head', {}, { 'x-forwarded-for': '6.6.6.6' }))[0], 200, 'a hundred stalled requests don’t hold up even their own address');
+  is([...new Set(await Promise.all(slow))], ['cut'], 'and are cut off');
+  const heavy = await Promise.all([...Array(20)].map(() => send('7.7.7.7', 'x'.repeat(4_100_000))));
+  ok(heavy.includes(429) && heavy.includes('cut'), 'one address can only have 64 MB waiting');
   is((await ask('head'))[0], 200, 'others are not held up');
 
   const full = await serve(8813, { WALLET_BACKUP_ENABLED: '1', WALLET_BACKUP_MIN_FREE_BYTES: String(2 ** 52) });

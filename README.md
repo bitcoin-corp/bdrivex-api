@@ -133,7 +133,7 @@ at the top of `src/wallet-backup.js`. It is off (503) unless `WALLET_BACKUP_ENAB
 - **Deleting** raises the number, so every other device meets a conflict, reads `deleted: true` and must stop until the
   person turns the backup on again. Off-site snapshots keep deleted copies until they expire.
 - **Limits**: 4 MB a copy, 120 signed requests a wallet per 11 minutes; from one address 512 MB an hour and 2 GB a day
-  (`WALLET_BACKUP_BYTES_PER_IP_HOUR`, `_DAY`), 12 unfinished requests at once.
+  (`WALLET_BACKUP_BYTES_PER_IP_HOUR`, `_DAY`), 64 MB of unfinished requests at once.
 - **Full**: `WALLET_BACKUP_MAX_BYTES` (8 GB; the last quarter only for wallets here for a week or more) and
   `WALLET_BACKUP_MIN_FREE_BYTES` (4 GB of disk left alone). Past them a wallet still saves inside what it has, or 256 KB;
   its older copies make way. From 60% the log says `wallet backup: N% full` once an hour. A 64 KB backup with its whole
