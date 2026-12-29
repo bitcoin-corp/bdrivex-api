@@ -63,9 +63,10 @@ async function verifyRequest(b, origin, now) {
 const RECENT_MAX = 48, DAILY = 30, MONTHLY = 12, BEFORE_SHRUNK_MAX = 10, BEFORE_SHRUNK_DAYS = 90;
 /** What one key's copies may add up to. Only wallets with very large copies ever meet it. */
 export const BYTES_PER_KEY = 96 * 1024 * 1024;
-/** And in its first week, so wallets made only to fill the store can't take much each. */
+/** In its first week; it grows by as much each week, so wallets made only to fill the store can't take much each. */
 export const BYTES_NEW_KEY = 12 * 1024 * 1024;
 const NEW_KEY_MS = 7 * DAY;
+const budgetAt = (age, most) => Math.min(most, BYTES_NEW_KEY * (1 + Math.max(0, Math.floor(age / NEW_KEY_MS))));
 
 /**
  * Which copies to keep. `copies`: [{ n, at, size, shrunk }]. Returns a Set of n.
@@ -150,6 +151,8 @@ export function openBackupStore(file, { budget = BYTES_PER_KEY } = {}) {
       return 'ok';
     }),
     head: headOf,
+    /** When this key's first copy came, or null. Kept when the copies are deleted. */
+    since: (key) => sql.head.get(key)?.since ?? null,
     list: (key) => sql.list.all(key).map((c) => ({ ...c, shrunk: !!c.shrunk })),
     get: (key, n) => sql.get.get(key, n) ?? null,
     put: (key, expect, bundle, shrunk, now) => tx(() => {
@@ -161,7 +164,7 @@ export function openBackupStore(file, { budget = BYTES_PER_KEY } = {}) {
       sql.add.run(key, n + 1, now, size, shrunk || (prev && size * 2 < prev.size) ? 1 : 0, bundle);
       sql.setHead.run(key, n + 1, now);
       const all = sql.list.all(key);
-      const keep = copiesToKeep(all, now, now - sql.head.get(key).since < NEW_KEY_MS ? Math.min(budget, BYTES_NEW_KEY) : budget);
+      const keep = copiesToKeep(all, now, budgetAt(now - sql.head.get(key).since, budget));
       for (const c of all) if (!keep.has(c.n)) sql.drop.run(key, c.n);
       return { saved: true, n: n + 1 };
     }),
@@ -202,7 +205,9 @@ export function makeWalletBackup({ store, origin, now = () => Date.now(), roomFo
     if (used !== 'ok') return [401, { error: 'replay' }];
 
     if (b.op === 'put') {
-      if (!(await roomFor(Buffer.byteLength(p.bundle, 'utf8'), store.head(key) === 0))) return [503, { error: 'full' }];
+      // By age, not by having a copy: a tiny first copy must not open the space kept for wallets already here.
+      const since = store.since(key);
+      if (!(await roomFor(Buffer.byteLength(p.bundle, 'utf8'), since === null || t - since < NEW_KEY_MS))) return [503, { error: 'full' }];
       const r = store.put(key, p.expect, p.bundle, p.shrunk === true, t);
       return r.saved ? [200, { n: r.n }] : [409, { error: 'conflict', n: r.n }];
     }

@@ -592,7 +592,7 @@ const backupStore = env.WALLET_BACKUP_ENABLED === '1' ? openBackupStore(join(DAT
 const walletBackup = backupStore && makeWalletBackup({
   store: backupStore,
   origin: BACKUP_ORIGIN,
-  // The last quarter is only for wallets that already have copies, so new ones can never stop theirs.
+  // The last quarter is only for wallets here for a week or more, so new ones can never stop theirs.
   roomFor: async (bytes, isNew) => {
     const d = await statfs(DATA);
     const ok = d.bavail * d.bsize - bytes > BACKUP_MIN_FREE && backupStore.bytes() + bytes < BACKUP_MAX * (isNew ? 0.75 : 1);

@@ -128,9 +128,9 @@ at the top of `src/wallet-backup.js`. It is off (503) unless `WALLET_BACKUP_ENAB
   delete, orphan and mirror code can't reach it. So it needs its **own** off-site copy: `node scripts/wallet-backup-snapshot.mjs
   <DATA_DIR>/wallet-backup.db <new file>` writes a consistent one while the server runs. Never copy the live file by hand.
 - **Kept**: the newest always; the last copy before one that shrank, 90 days; the last of each day for 30 days and of
-  each month for 12; everything from the last 24 hours, at most 48. At most 96 MB a wallet, 12 MB in its first week.
+  each month for 12; everything from the last 24 hours, at most 48. At most 96 MB a wallet, starting at 12 MB and growing by 12 MB a week.
 - **Limits**: 4 MB a copy, 120 signed requests a wallet per 11 minutes. `WALLET_BACKUP_BYTES_PER_IP_HOUR` (512 MB),
-  `WALLET_BACKUP_MAX_BYTES` (8 GB in all; the last quarter only for wallets that already have copies) and `WALLET_BACKUP_MIN_FREE_BYTES` (4 GB of disk left alone). Past the last
+  `WALLET_BACKUP_MAX_BYTES` (8 GB in all; the last quarter only for wallets here for a week or more) and `WALLET_BACKUP_MIN_FREE_BYTES` (4 GB of disk left alone). Past the last
   two, new copies get 503 `full`; reading always works. Watch the log for `wallet backup: no room`.
 - `WALLET_BACKUP_ORIGIN` is the address wallets sign for (default `https://files.bdrivex.com` in production).
 
