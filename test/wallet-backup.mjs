@@ -6,6 +6,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { request } from 'node:http';
+import { DatabaseSync } from 'node:sqlite';
 import { PrivateKey, ProtoWallet } from '@bsv/sdk';
 import { copiesToKeep, makeWalletBackup, openBackupStore, requestMessage, KEY_ID, MAX_BUNDLE, MAX_PER_KEY, NONCE_KEEP_MS, PROTOCOL, WINDOW_MS } from '../src/wallet-backup.js';
 
@@ -49,11 +51,8 @@ const H = 3600_000, D = 24 * H, T0 = Date.UTC(2026, 11, 29, 12);
 
   const lone = [{ n: 7, at: T0 - 900 * D, size: 10, shrunk: false }];
   ok(copiesToKeep(lone, T0).has(7), 'a wallet left alone for years keeps its newest');
-  const good = { n: 1, at: T0 - 60 * D - 5 * H, size: 9000, shrunk: false };
-  const after = [...Array(200)].map((_, i) => ({ n: i + 2, at: T0 - 60 * D + i * 60_000, size: 100, shrunk: i === 0 }));
-  ok(copiesToKeep([good, ...after], T0).has(1), 'the copy before a shrunk one is kept 60 days on');
-  const old = [good, ...after].map((c) => ({ ...c, at: c.at - 31 * D }));
-  ok(!copiesToKeep(old, T0).has(1), 'and not held for ever');
+  const held = [{ n: 1, at: T0 - 60 * D, size: 9000, keep_until: T0 + 1 }, { n: 2, at: T0 - 60 * D + 1, size: 100, keep_until: 0 }, { n: 3, at: T0, size: 100, keep_until: 0 }];
+  ok(copiesToKeep(held, T0).has(1) && !copiesToKeep(held, T0 + 2).has(1), 'a held copy stays until its time is up, and not for ever');
   const big = [...Array(60)].map((_, i) => ({ n: i + 1, at: T0 - (60 - i) * 60_000, size: 4_000_000, shrunk: false }));
   const k = copiesToKeep(big, T0, 40_000_000);
   ok(k.has(60) && k.size === 10, 'large copies stay inside the budget, newest first');
@@ -65,34 +64,36 @@ console.log('signed requests');
 {
   let clock = T0;
   const store = openBackupStore(join(dir, 'unit.db'));
-  let room = true, asked;
+  let room = 'ok', asked;
   const handle = makeWalletBackup({ store, origin: ORIGIN, now: () => clock, roomFor: (...x) => { asked = x; return room; } });
   const a = await person(), b = await person();
   const ask = async (who, op, payload = {}, o = {}) => handle(await signed(who, op, payload, { at: clock, ...o }));
 
-  is(await ask(a, 'head'), [200, { n: 0, at: null, size: 0 }], 'no copy yet');
-  is(await ask(a, 'get'), [200, { n: 0, at: null, size: 0, bundle: null }], 'nothing to get');
+  is(await ask(a, 'head'), [200, { n: 0, at: null, size: 0, deleted: false }], 'no copy yet');
+  is(await ask(a, 'get'), [200, { n: 0, at: null, size: 0, deleted: false, bundle: null }], 'nothing to get');
   is(await ask(a, 'put', { expect: 0, bundle: 'one' }), [200, { n: 1 }], 'the first copy is number 1');
   is(asked, [3, true], 'a first copy is counted as a new wallet');
   is(await ask(a, 'put', { expect: 0, bundle: 'other' }), [409, { error: 'conflict', n: 1 }], 'a device that had not seen it meets a conflict');
-  is((await ask(a, 'get'))[1], { n: 1, at: T0, size: 3, bundle: 'one' }, 'and changed nothing');
+  is((await ask(a, 'get'))[1], { n: 1, at: T0, size: 3, deleted: false, bundle: 'one' }, 'and changed nothing');
   is(await ask(a, 'put', { expect: 5, bundle: 'x' }), [409, { error: 'conflict', n: 1 }], 'a number from the future is a conflict too');
-  is(await ask(b, 'get'), [200, { n: 0, at: null, size: 0, bundle: null }], 'another wallet sees nothing of it');
+  is(await ask(b, 'get'), [200, { n: 0, at: null, size: 0, deleted: false, bundle: null }], 'another wallet sees nothing of it');
   is(await ask(b, 'get', { n: 1 }), [404, { error: 'not-found' }], 'nor by asking for the number');
 
   clock += H;
-  await ask(a, 'put', { expect: 1, bundle: 'z'.repeat(1000) });
+  await ask(a, 'put', { expect: 1, bundle: 'z'.repeat(60_000) });
   await ask(a, 'put', { expect: 2, bundle: 'small' });
   await ask(a, 'put', { expect: 3, bundle: 'small2', shrunk: true });
-  is((await ask(a, 'list'))[1].copies.map((c) => [c.n, c.size, c.shrunk]), [[4, 6, true], [3, 5, true], [2, 1000, false], [1, 3, false]], 'the list, with a sudden drop marked even when the wallet did not say so');
-  is((await ask(a, 'get', { n: 2 }))[1].bundle.length, 1000, 'an older copy by its number');
+  is((await ask(a, 'list'))[1].copies.map((c) => [c.n, c.size, c.shrunk]), [[4, 6, true], [3, 5, true], [2, 60_000, false], [1, 3, false]], 'the list, with a sudden drop marked even when the wallet did not say so');
+  is((await ask(a, 'get', { n: 2 }))[1].bundle.length, 60_000, 'an older copy by its number');
 
   const again = await signed(a, 'delete', {}, { at: clock });
-  is(await handle(again), [200, { deleted: true, n: 4 }], 'delete');
-  is(await ask(a, 'list'), [200, { n: 4, copies: [] }], 'every copy went');
-  is(await ask(a, 'get'), [200, { n: 4, at: null, size: 0, bundle: null }], 'the number stays');
-  is(await ask(a, 'put', { expect: 0, bundle: 'x' }), [409, { error: 'conflict', n: 4 }], 'an old device does not bring it back by accident');
-  is(await ask(a, 'put', { expect: 4, bundle: 'fresh' }), [200, { n: 5 }], 'one that knows can start again');
+  is(await handle(again), [200, { deleted: true, n: 5 }], 'delete');
+  is(await ask(a, 'list'), [200, { n: 5, copies: [] }], 'every copy went');
+  is(await ask(a, 'get'), [200, { n: 5, at: null, size: 0, deleted: true, bundle: null }], 'and it says so');
+  is(await ask(a, 'put', { expect: 0, bundle: 'x' }), [409, { error: 'conflict', n: 5 }], 'an old device does not bring it back by accident');
+  is(await ask(a, 'put', { expect: 4, bundle: 'x' }), [409, { error: 'conflict', n: 5 }], 'nor one that was up to date');
+  is(await ask(a, 'delete'), [200, { deleted: true, n: 5 }], 'deleting nothing changes nothing');
+  is(await ask(a, 'put', { expect: 5, bundle: 'fresh' }), [200, { n: 6 }], 'one that knows can start again');
   is(await handle(again), [401, { error: 'replay' }], 'the delete can’t be sent twice');
   clock += NONCE_KEEP_MS + 1;
   is(await handle(again), [401, { error: 'clock' }], 'nor later, once its nonce is forgotten');
@@ -110,11 +111,30 @@ console.log('signed requests');
     is((await ask(a, 'put', p))[0], 400, `bad put refused: ${JSON.stringify(p)}`);
   is((await ask(a, 'get', { n: 0 }))[0], 400, 'bad number refused');
   is(await ask(a, 'put', { expect: 5, bundle: 'x'.repeat(MAX_BUNDLE + 1) }), [413, { error: 'too-big' }], 'over 4 MB refused');
-  is(await ask(a, 'put', { expect: 5, bundle: 'x'.repeat(MAX_BUNDLE) }), [200, { n: 6 }], 'exactly 4 MB fits');
-  room = false;
-  is(await ask(a, 'put', { expect: 6, bundle: 'x' }), [503, { error: 'full' }], 'no room: no new copy');
+  is(await ask(a, 'put', { expect: 6, bundle: 'x'.repeat(MAX_BUNDLE) }), [200, { n: 7 }], 'exactly 4 MB fits');
+  // Saved one at a time, thinned each time, as the server does.
+  const steady = async (sizes, every, o = {}) => {
+    const w = await person();
+    let n = 0;
+    for (const s of sizes) { await ask(w, 'put', { expect: n++, bundle: 'x'.repeat(s), ...(o[n] ?? {}) }); clock += every; }
+    return { w, n, left: (await ask(w, 'list'))[1].copies.map((c) => c.n) };
+  };
+  ok((await steady([60_000, ...Array(120).fill(40_000)], 5 * 60_000, { 2: { shrunk: true } })).left.includes(1), 'the copy before a shrunk one outlives 120 more');
+  ok((await steady([3_900_000, 1_500_000, ...Array(20).fill(1_600_000)], 5 * 60_000)).left.includes(1), 'in a new wallet’s first week too');
+  ok((await steady([44_000, 22_000, ...Array(60).fill(22_000)], 5 * 60_000)).left.includes(1), 'and for a small address book that empties');
+  ok((await steady([...Array(12)].map((_, i) => 2_000_000 >> i).concat(Array(60).fill(500)), 5 * 60_000, Object.fromEntries([...Array(11)].map((_, i) => [i + 2, { shrunk: true }])))).left.includes(1), 'and after eleven shrinks in a row');
+  // A full store.
+  const e = await steady(Array(10).fill(200_000), 60_000);
+  room = 'tight';
+  is(await ask(e.w, 'put', { expect: 10, bundle: 'y'.repeat(300_000) }), [200, { n: 11 }], 'full: a wallet still saves inside what it has');
+  ok((await ask(e.w, 'list'))[1].copies.reduce((x, c) => x + c.size, 0) <= 2_000_000, 'its own older copies make way');
+  is((await steady([200_000], 1)).n, 1, 'full: a new wallet has a small space');
+  is(await ask(await person(), 'put', { expect: 0, bundle: 'y'.repeat(300_000) }), [503, { error: 'full' }], 'but not a large one');
+  room = 'none';
+  is(await ask(await person(), 'put', { expect: 0, bundle: 'x' }), [503, { error: 'full' }], 'really full: nothing new');
+  is((await ask(e.w, 'put', { expect: 11, bundle: 'y'.repeat(200_000) }))[0], 200, 'but those here go on saving');
   is((await ask(a, 'get'))[0], 200, 'but reading works');
-  room = true;
+  room = 'ok';
 
   const c = await person();
   let last;
@@ -138,7 +158,7 @@ console.log('signed requests');
   is((await ask(d, 'list'))[1].copies.length, 24, 'and never over 96 MB');
   store.close();
   const re = openBackupStore(join(dir, 'unit.db'));
-  is(re.head(a.key), 6, 'still there after a restart');
+  is(re.head(a.key), 7, 'still there after a restart');
   re.close();
 }
 
@@ -164,7 +184,7 @@ async function serve(port, extra) {
   is([r.status, await r.json()], [503, { error: 'not-available' }], 'off unless switched on');
   ok(!existsSync(join(dir, '8811', 'wallet-backup.db')), 'and no database is made');
 
-  const on = await serve(8812, { WALLET_BACKUP_ENABLED: '1', WALLET_BACKUP_MIN_FREE_BYTES: '1', WALLET_BACKUP_BYTES_PER_IP_HOUR: String(9 * 2 ** 20) });
+  const on = await serve(8812, { WALLET_BACKUP_ENABLED: '1', WALLET_BACKUP_MIN_FREE_BYTES: '1', WALLET_BACKUP_TIDY_MS: '100', WALLET_BACKUP_BODY_MS: '900', WALLET_BACKUP_BYTES_PER_IP_HOUR: String(9 * 2 ** 20) });
   const ask = async (op, payload = {}, h) => { const x = await on.post(await signed(who, op, payload, { at: Date.now(), origin: on.base }), h); return [x.status, await x.json(), x.headers]; };
   const bundle = JSON.stringify({ kind: 'bwallet-backup', ct: 'SEALED-' + 'A'.repeat(3_900_000) });
   const put = await ask('put', { expect: 0, bundle });
@@ -198,8 +218,22 @@ async function serve(port, extra) {
   const s = openBackupStore(snap);
   ok(s.get(who.key, s.head(who.key)).bundle === bundle, 'the snapshot opens and holds the copy');
   s.close();
+  // A delete while a snapshot is reading must not hold up the server, and is tidied once the snapshot ends.
+  const reader = new DatabaseSync(db, { readOnly: true });
+  reader.exec('BEGIN'); reader.prepare('SELECT COUNT(*) FROM copies').get();
+  const t0 = Date.now();
   await ask('delete');
+  await new Promise((r) => setTimeout(r, 300));
+  await fetch(on.base + '/health');
+  ok(Date.now() - t0 < 1500, `a delete during a snapshot holds nobody up (${Date.now() - t0} ms)`);
+  reader.exec('COMMIT'); reader.close();
+  await new Promise((r) => setTimeout(r, 500));
   ok(![db, `${db}-wal`].some((f) => existsSync(f) && readFileSync(f).includes('SEALED-AAAA')), 'deleted copies are wiped from the database and its journal');
+
+  const slow = [...Array(14)].map(() => { const q = request(on.base + '/v1/wallet-backup', { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': 1000, 'x-forwarded-for': '6.6.6.6' } }); const p = new Promise((r) => { q.on('response', (x) => r(x.statusCode)); q.on('error', () => r('cut')); }); q.write('{'); return p; });
+  const ends = await Promise.all(slow);
+  is([ends.filter((x) => x === 429).length, ends.filter((x) => x === 'cut').length], [2, 12], 'unfinished requests: 12 at once from one address, and cut off in time');
+  is((await ask('head'))[0], 200, 'others are not held up');
 
   const full = await serve(8813, { WALLET_BACKUP_ENABLED: '1', WALLET_BACKUP_MIN_FREE_BYTES: String(2 ** 52) });
   const f = await full.post(await signed(who, 'put', { expect: 0, bundle: 'x' }, { at: Date.now(), origin: full.base }));

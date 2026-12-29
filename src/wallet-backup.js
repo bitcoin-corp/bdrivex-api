@@ -2,11 +2,13 @@
 // settings). The wallet seals each copy on the device with a key made from its owner's key; only ciphertext gets here.
 //
 //   POST /v1/wallet-backup { op, identityKey, timestamp, nonce, payload, signature }     (payload is a JSON string)
-//     head   {}                          -> { n, at, size }            n: 0 when there was never a copy
-//     get    { n? }                      -> { n, at, size, bundle }    the newest, or copy n. bundle: null when none
+//     head   {}                          -> { n, at, size, deleted }   n: 0 when there was never a copy
+//     get    { n? }                      -> { n, at, size, deleted, bundle }   the newest, or copy n. bundle: null when none
 //     list   {}                          -> { n, copies: [{ n, at, size, shrunk }] }   newest first
 //     put    { expect, bundle, shrunk? } -> { n } (= expect + 1)  |  409 { error: 'conflict', n }
-//     delete {}                          -> { deleted: true, n }       every copy goes; the numbering carries on
+//     delete {}                          -> { deleted: true, n }       every copy goes, and the number goes up by one
+// `deleted: true` (a number but no copy) means the person deleted their backup on some device: a wallet that meets it
+// must stop, not merge and save again, until the person turns the backup back on.
 //
 // Every request, reads included, is signed by the identity key (BRC-43 [2,'bwallet backup'], keyID 'request 1',
 // counterparty 'anyone') over the method, THIS server's origin and path, the op, the key, a timestamp, a one-time
@@ -60,7 +62,11 @@ async function verifyRequest(b, origin, now) {
   } catch { return 'bad-signature'; }
 }
 
-const RECENT_MAX = 48, DAILY = 30, MONTHLY = 12, BEFORE_SHRUNK_MAX = 10, BEFORE_SHRUNK_DAYS = 90;
+const RECENT_MAX = 48, DAILY = 30, MONTHLY = 12, BEFORE_SHRUNK_MAX = 10, BEFORE_SHRUNK_MS = 90 * DAY;
+/** Wallets pad their copies to 16 KB steps, so a small address book that empties barely shrinks. */
+const SHRUNK_SLACK = 16 * 1024;
+/** Space every wallet can count on, even when the store is full. */
+export const BYTES_ALWAYS = 256 * 1024;
 /** What one key's copies may add up to. Only wallets with very large copies ever meet it. */
 export const BYTES_PER_KEY = 96 * 1024 * 1024;
 /** In its first week; it grows by as much each week, so wallets made only to fill the store can't take much each. */
@@ -69,9 +75,9 @@ const NEW_KEY_MS = 7 * DAY;
 const budgetAt = (age, most) => Math.min(most, BYTES_NEW_KEY * (1 + Math.max(0, Math.floor(age / NEW_KEY_MS))));
 
 /**
- * Which copies to keep. `copies`: [{ n, at, size, shrunk }]. Returns a Set of n.
+ * Which copies to keep. `copies`: [{ n, at, size, keep_until }]. Returns a Set of n.
  * In order of importance, while they fit in `budget` (the newest always stays):
- *   the newest · the last copy before each shrunk one, for 90 days · the last copy of each of the last 30 days ·
+ *   the newest · copies held because the next one shrank (keep_until), the largest first · the last copy of each of the last 30 days ·
  *   the last of each of the last 12 months · everything from the last 24 hours, at most 48.
  */
 export function copiesToKeep(copies, now, budget = BYTES_PER_KEY) {
@@ -81,7 +87,7 @@ export function copiesToKeep(copies, now, budget = BYTES_PER_KEY) {
   let left = budget - c[0].size;
   const take = (x) => { if (!keep.has(x.n) && x.size <= left) { keep.add(x.n); left -= x.size; } };
 
-  c.slice(1).filter((_, i) => c[i].shrunk && now - c[i].at <= BEFORE_SHRUNK_DAYS * DAY).slice(0, BEFORE_SHRUNK_MAX).forEach(take);
+  c.filter((x) => x.keep_until > now).sort((a, b) => b.size - a.size || b.n - a.n).slice(0, BEFORE_SHRUNK_MAX).forEach(take);
 
   const lastOfEach = (len, days, max) => {
     const seen = new Set();
@@ -112,7 +118,9 @@ export function openBackupStore(file, { budget = BYTES_PER_KEY } = {}) {
     CREATE TABLE IF NOT EXISTS heads (identity_key TEXT PRIMARY KEY, n INTEGER NOT NULL, since INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS copies (
       identity_key TEXT NOT NULL, n INTEGER NOT NULL, at INTEGER NOT NULL, size INTEGER NOT NULL,
-      shrunk INTEGER NOT NULL DEFAULT 0, bundle TEXT NOT NULL,
+      shrunk INTEGER NOT NULL DEFAULT 0,
+      keep_until INTEGER NOT NULL DEFAULT 0, -- set on the good copy itself when a shrunk one follows it
+      bundle TEXT NOT NULL,
       PRIMARY KEY (identity_key, n));
     CREATE TABLE IF NOT EXISTS nonces (
       identity_key TEXT NOT NULL, nonce TEXT NOT NULL, expires_at INTEGER NOT NULL,
@@ -127,9 +135,10 @@ export function openBackupStore(file, { budget = BYTES_PER_KEY } = {}) {
     nonce: q('INSERT INTO nonces (identity_key, nonce, expires_at) VALUES (?, ?, ?)'),
     head: q('SELECT n, since FROM heads WHERE identity_key = ?'),
     setHead: q('INSERT INTO heads (identity_key, n, since) VALUES (?1, ?2, ?3) ON CONFLICT(identity_key) DO UPDATE SET n = ?2'),
-    list: q('SELECT n, at, size, shrunk FROM copies WHERE identity_key = ? ORDER BY n DESC'),
+    list: q('SELECT n, at, size, shrunk, keep_until FROM copies WHERE identity_key = ? ORDER BY n DESC'),
     get: q('SELECT n, at, size, bundle FROM copies WHERE identity_key = ? AND n = ?'),
     add: q('INSERT INTO copies (identity_key, n, at, size, shrunk, bundle) VALUES (?, ?, ?, ?, ?, ?)'),
+    hold: q('UPDATE copies SET keep_until = ? WHERE identity_key = ? AND n = ?'),
     drop: q('DELETE FROM copies WHERE identity_key = ? AND n = ?'),
     dropAll: q('DELETE FROM copies WHERE identity_key = ?'),
     pages: q('PRAGMA page_count'),
@@ -140,6 +149,7 @@ export function openBackupStore(file, { budget = BYTES_PER_KEY } = {}) {
     db.exec('BEGIN IMMEDIATE');
     try { const r = fn(); db.exec('COMMIT'); return r; } catch (e) { db.exec('ROLLBACK'); throw e; }
   };
+  let untidy = false; // copies were deleted since the journal file was last emptied
   const headOf = (key) => sql.head.get(key)?.n ?? 0;
   return {
     /** 'ok', 'replay' or 'rate'. */
@@ -153,25 +163,48 @@ export function openBackupStore(file, { budget = BYTES_PER_KEY } = {}) {
     head: headOf,
     /** When this key's first copy came, or null. Kept when the copies are deleted. */
     since: (key) => sql.head.get(key)?.since ?? null,
-    list: (key) => sql.list.all(key).map((c) => ({ ...c, shrunk: !!c.shrunk })),
+    list: (key) => sql.list.all(key).map(({ keep_until, ...c }) => ({ ...c, shrunk: !!c.shrunk })),
     get: (key, n) => sql.get.get(key, n) ?? null,
-    put: (key, expect, bundle, shrunk, now) => tx(() => {
+    /**
+     * `room`: 'ok'; 'tight' (the store is full: this wallet may use what it already has, or BYTES_ALWAYS); or 'none'
+     * (only what it already has). In both, its own oldest copies make way, so a full store never stops a backup.
+     */
+    put: (key, expect, bundle, shrunk, now, room = 'ok') => tx(() => {
       const n = headOf(key);
       if (n !== expect) return { saved: false, n };
       const size = Buffer.byteLength(bundle, 'utf8');
-      const prev = sql.list.all(key)[0];
-      // The wallet says when its copy shrank; a copy under half the size of the last one counts even if it didn't.
-      sql.add.run(key, n + 1, now, size, shrunk || (prev && size * 2 < prev.size) ? 1 : 0, bundle);
+      const had = sql.list.all(key), prev = had[0];
+      let most = budgetAt(now - (sql.head.get(key)?.since ?? now), budget);
+      if (room !== 'ok') {
+        most = Math.min(most, Math.max(had.reduce((sum, c) => sum + c.size, 0), room === 'tight' ? BYTES_ALWAYS : 0));
+        if (size > most) return { saved: false, full: true, n };
+      }
+      // The wallet says when its copy shrank; one about half the size of the last counts even if it didn't.
+      const less = !!prev && (shrunk || size * 2 < prev.size + SHRUNK_SLACK);
+      if (less) sql.hold.run(now + BEFORE_SHRUNK_MS, key, prev.n);
+      sql.add.run(key, n + 1, now, size, less || shrunk ? 1 : 0, bundle);
       sql.setHead.run(key, n + 1, now);
       const all = sql.list.all(key);
-      const keep = copiesToKeep(all, now, budgetAt(now - sql.head.get(key).since, budget));
-      for (const c of all) if (!keep.has(c.n)) sql.drop.run(key, c.n);
+      const keep = copiesToKeep(all, now, most);
+      for (const c of all) if (!keep.has(c.n)) { sql.drop.run(key, c.n); untidy = true; }
       return { saved: true, n: n + 1 };
     }),
-    remove: (key) => {
-      const n = tx(() => { sql.dropAll.run(key); return headOf(key); });
-      db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); // empties the journal file, so the deleted copies aren't left in it
+    remove: (key, now) => {
+      const n = tx(() => {
+        const n = headOf(key);
+        if (!sql.dropAll.run(key).changes) return n; // nothing there, or deleted already
+        sql.setHead.run(key, n + 1, now); // so a device that is up to date meets a conflict too
+        untidy = true;
+        return n + 1;
+      });
       return n;
+    },
+    /** Empties the journal file so deleted copies aren't left in it. Never waits: if a snapshot is reading, try again later. */
+    tidy: () => {
+      if (!untidy) return true;
+      db.exec('PRAGMA busy_timeout = 0');
+      try { untidy = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get().busy !== 0; } catch { /* next time */ } finally { db.exec('PRAGMA busy_timeout = 5000'); }
+      return !untidy;
     },
     /** Bytes in use (pages freed by deletes are used again, so they don't count). */
     bytes: () => (sql.pages.get().page_count - sql.free.get().freelist_count) * sql.pageSize.get().page_size,
@@ -181,9 +214,9 @@ export function openBackupStore(file, { budget = BYTES_PER_KEY } = {}) {
 
 /**
  * makeWalletBackup({ store, origin, now, roomFor }) -> handle(body) -> [status, json].
- * roomFor(bytes, isNew): false when the server is short of disk; then only `put` is refused, so copies can always be read.
+ * roomFor(bytes, isNew): 'ok', 'tight' or 'none', see put above. Reading always works.
  */
-export function makeWalletBackup({ store, origin, now = () => Date.now(), roomFor = () => true }) {
+export function makeWalletBackup({ store, origin, now = () => Date.now(), roomFor = () => 'ok' }) {
   return async function handle(body) {
     const b = body && typeof body === 'object' ? body : {};
     const t = now();
@@ -207,20 +240,22 @@ export function makeWalletBackup({ store, origin, now = () => Date.now(), roomFo
     if (b.op === 'put') {
       // By age, not by having a copy: a tiny first copy must not open the space kept for wallets already here.
       const since = store.since(key);
-      if (!(await roomFor(Buffer.byteLength(p.bundle, 'utf8'), since === null || t - since < NEW_KEY_MS))) return [503, { error: 'full' }];
-      const r = store.put(key, p.expect, p.bundle, p.shrunk === true, t);
+      const room = await roomFor(Buffer.byteLength(p.bundle, 'utf8'), since === null || t - since < NEW_KEY_MS);
+      const r = store.put(key, p.expect, p.bundle, p.shrunk === true, t, room);
+      if (r.full) return [503, { error: 'full' }];
       return r.saved ? [200, { n: r.n }] : [409, { error: 'conflict', n: r.n }];
     }
-    if (b.op === 'delete') return [200, { deleted: true, n: store.remove(key) }];
+    if (b.op === 'delete') return [200, { deleted: true, n: store.remove(key, t) }];
     const n = store.head(key);
     if (b.op === 'list') return [200, { n, copies: store.list(key) }];
     if (b.op === 'get' && p.n !== undefined) {
       const c = store.get(key, p.n);
-      return c ? [200, c] : [404, { error: 'not-found' }];
+      return c ? [200, { ...c, deleted: false }] : [404, { error: 'not-found' }];
     }
-    // The newest. After a delete there is a number but no copy: size 0, and the next put expects that number.
+    // The newest. After a delete there is a number but no copy; switched on again, the next put expects that number.
     const c = n ? store.get(key, n) : null;
     const { bundle = null, ...head } = c ?? { n, at: null, size: 0 };
+    head.deleted = n > 0 && !c;
     return [200, b.op === 'get' ? { ...head, bundle } : head];
   };
 }

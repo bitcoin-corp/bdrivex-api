@@ -167,7 +167,7 @@ const windows = new Map();
 function bump(k, perMs, by = 1) {
   const t = now();
   let w = windows.get(k);
-  if (!w || t - w.start > perMs) windows.set(k, (w = { start: t, n: 0 }));
+  if (!w || t - w.start > perMs) windows.set(k, (w = { start: t, n: 0, perMs }));
   w.n += by;
   return w.n;
 }
@@ -587,28 +587,55 @@ const network = (a) => {
 const BACKUP_MIN_FREE = Number(env.WALLET_BACKUP_MIN_FREE_BYTES || 4 * GiB);
 const BACKUP_MAX = Number(env.WALLET_BACKUP_MAX_BYTES || 8 * GiB);
 const BACKUP_PER_IP = Number(env.WALLET_BACKUP_BYTES_PER_IP_HOUR || 512 * 1024 * 1024);
+const BACKUP_PER_IP_DAY = Number(env.WALLET_BACKUP_BYTES_PER_IP_DAY || 2 * GiB);
 const BACKUP_ORIGIN = (env.WALLET_BACKUP_ORIGIN || (PROD ? 'https://files.bdrivex.com' : `http://127.0.0.1:${PORT}`)).replace(/\/$/, '');
 const backupStore = env.WALLET_BACKUP_ENABLED === '1' ? openBackupStore(join(DATA, 'wallet-backup.db')) : null;
 const walletBackup = backupStore && makeWalletBackup({
   store: backupStore,
   origin: BACKUP_ORIGIN,
-  // The last quarter is only for wallets here for a week or more, so new ones can never stop theirs.
+  // The last quarter is only for wallets here for a week or more, so new ones can never crowd them out. Past the limits
+  // a wallet still saves inside what it already has (src/wallet-backup.js put).
   roomFor: async (bytes, isNew) => {
     const d = await statfs(DATA);
-    const ok = d.bavail * d.bsize - bytes > BACKUP_MIN_FREE && backupStore.bytes() + bytes < BACKUP_MAX * (isNew ? 0.75 : 1);
-    if (!ok) console.error(`[bdrivex] wallet backup: no room for ${isNew ? 'new wallets' : 'new copies'}`);
-    return ok;
+    const free = d.bavail * d.bsize - bytes, used = backupStore.bytes() + bytes;
+    const room = free > BACKUP_MIN_FREE && used < BACKUP_MAX * (isNew ? 0.75 : 1) ? 'ok' : free > BACKUP_MIN_FREE / 2 && used < BACKUP_MAX * 1.25 ? 'tight' : 'none';
+    if ((room !== 'ok' || used > BACKUP_MAX * 0.6) && bump('backup|warned', 3600_000) === 1)
+      console.error(`[bdrivex] wallet backup: ${Math.round((used / BACKUP_MAX) * 100)}% full, ${Math.round(free / GiB)} GB of disk free (${room})`);
+    return room;
   },
 });
+if (backupStore) setInterval(() => backupStore.tidy(), Number(env.WALLET_BACKUP_TIDY_MS || 60_000)).unref();
+
+// Bodies are held in memory until they are checked, so only so many at once, and none may dawdle.
+const BACKUP_AT_ONCE = 64, BACKUP_AT_ONCE_PER_IP = 12, BACKUP_BODY_MS = Number(env.WALLET_BACKUP_BODY_MS || 120_000);
+const reading = new Map();
+let readingAll = 0;
+async function backupBody(req, from) {
+  const mine = reading.get(from) ?? 0;
+  if (readingAll >= BACKUP_AT_ONCE || mine >= BACKUP_AT_ONCE_PER_IP) return null;
+  readingAll++; reading.set(from, mine + 1);
+  const late = setTimeout(() => req.destroy(), BACKUP_BODY_MS);
+  try { return await readJson(req, BACKUP_BODY); }
+  finally {
+    clearTimeout(late); readingAll--;
+    const left = reading.get(from) - 1;
+    if (left) reading.set(from, left); else reading.delete(from);
+  }
+}
 route('POST', /^\/v1\/wallet-backup$/, async (req) => {
   if (!walletBackup) return [503, { error: 'not-available' }];
+  const from = network(ip(req)), wait = (s) => [429, { error: 'rate-limited' }, { 'retry-after': String(s) }];
   // Per address, and generous: a phone network or an office can put thousands of people behind one.
-  if (bump(`backup|ip|${network(ip(req))}`, 60_000) > 1200) return [429, { error: 'rate-limited' }, { 'retry-after': '60' }];
+  if (bump(`backup|ip|${from}`, 60_000) > 1200) return wait(60);
   if (Number(req.headers['content-length']) > BACKUP_BODY) return [413, { error: 'too-big' }];
-  const body = await readJson(req, BACKUP_BODY);
+  const body = await backupBody(req, from);
+  if (!body) return wait(5);
   // Copies sent from one address, so nobody can fill the store with wallets made for it. Reads never count.
-  if (body?.op === 'put' && bump(`backup-bytes|${network(ip(req))}`, 3600_000, Buffer.byteLength(String(body.payload ?? ''))) > BACKUP_PER_IP)
-    return [429, { error: 'rate-limited' }, { 'retry-after': '3600' }];
+  if (body.op === 'put') {
+    const bytes = Buffer.byteLength(String(body.payload ?? ''));
+    if (bump(`backup-bytes|${from}`, 3600_000, bytes) > BACKUP_PER_IP) return wait(3600);
+    if (bump(`backup-bytes-day|${from}`, 86400_000, bytes) > BACKUP_PER_IP_DAY) return wait(3600);
+  }
   return walletBackup(body);
 }, { public: true });
 
@@ -660,7 +687,8 @@ setInterval(async () => {
     await rm(tmpPath(id), { force: true });
   }
   S.sessions.prune.run(now());
-  windows.clear();
+  const t = now();
+  for (const [k, w] of windows) if (t - w.start > w.perMs) windows.delete(k); // daily counts last their day
 }, 3600_000).unref();
 
 export { server };
