@@ -81,6 +81,7 @@ export function openDb(file) {
       gen: q('SELECT gen FROM generations WHERE owner = ?'),
       bump: q('INSERT INTO generations (owner, gen) VALUES (?, 1) ON CONFLICT(owner) DO UPDATE SET gen = gen + 1'),
     },
+    owed: q('SELECT COALESCE(SUM(size - received), 0) AS n FROM uploads'), // still to come from every unfinished upload
     usage: q(`SELECT
       (SELECT COALESCE(SUM(size), 0) FROM files WHERE owner = ?1) AS stored,
       (SELECT COUNT(*) FROM files WHERE owner = ?1) AS files,

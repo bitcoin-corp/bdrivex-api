@@ -508,6 +508,48 @@ console.log('production defaults: open sign-up, every b*X site');
   s5.kill(); rmSync(d5, { recursive: true, force: true });
 }
 
+// ---- a full disk: new uploads are refused, everything else goes on
+{
+  const { statfsSync } = await import('node:fs');
+  const d6 = mkdtempSync(join(tmpdir(), 'bdrivex-full-')), B6 = 'http://127.0.0.1:8796', secret = randomBytes(32).toString('hex');
+  const boot = async (minFree) => {
+    const p = spawn(process.execPath, [join(here, '../src/server.js')], { env: { ...process.env, PORT: '8796', DATA_DIR: d6, ALLOWED_ORIGINS: ORIGIN, SESSION_SECRET: secret, SIGNUP: 'open', QUOTA_BYTES: String(2 ** 50), DISK_MIN_FREE_BYTES: String(minFree) }, stdio: ['ignore', 'inherit', 'ignore'] });
+    for (let i = 0; ; i++) { try { await fetch(B6 + '/health'); break; } catch { if (i > 50) throw new Error('server did not start'); await new Promise((r) => setTimeout(r, 100)); } }
+    return p;
+  };
+  const halt = (p) => new Promise((r) => { p.once('exit', r); p.kill(); });
+  let s6 = await boot(0);
+  try {
+    const p6 = (p, b, h = {}) => fetch(B6 + p, { method: 'POST', headers: { 'content-type': 'application/json', origin: ORIGIN, ...h }, body: JSON.stringify(b) });
+    const c6 = await (await p6('/v1/auth/challenge', { identityKey })).json();
+    const { signature } = await wallet.createSignature({ protocolID: c6.protocolID, keyID: c6.keyID, counterparty: 'anyone', data: Array.from(new TextEncoder().encode(c6.message)) });
+    const t6 = (await (await p6('/v1/auth/verify', { identityKey, nonce: c6.nonce, signature: Array.from(signature) })).json()).token;
+    const H = { authorization: `Bearer ${t6}`, origin: ORIGIN };
+    const kept = randomBytes(4096), late = randomBytes(4096);
+    const put = (b) => fetch(`${B6}/v1/blobs/${sha(b)}`, { method: 'PUT', headers: H, body: b });
+    ok((await put(kept)).status === 201, 'with room on the disk a file is saved');
+    const begun = await (await p6('/v1/uploads', { size: 4096 }, H)).json();
+    await halt(s6); s6 = await boot(2 ** 60);
+    const no = await p6('/v1/uploads', { size: 4096 }, H);
+    ok(no.status === 507 && /still download/.test((await no.json()).error), 'a full disk refuses a new upload and says why');
+    ok((await put(late)).status === 507, 'and a small file');
+    const chunk = await fetch(`${B6}/v1/uploads/${begun.id}`, { method: 'PATCH', headers: { ...H, 'upload-offset': '0' }, body: late });
+    ok(chunk.status === 507, 'and the rest of an upload that had begun');
+    ok((await put(kept)).status === 200, 'a file already saved is still answered');
+    const back = await fetch(`${B6}/v1/blobs/${sha(kept)}`, { headers: H });
+    ok(back.status === 200 && sha(Buffer.from(await back.arrayBuffer())) === sha(kept), 'saved files still download');
+    await halt(s6);
+    // Room for one of two big uploads: the second is refused because the first was promised the space.
+    const st = statfsSync(d6), GiB = 2 ** 30;
+    s6 = await boot(Math.max(0, st.bavail * st.bsize - 2 * GiB));
+    const big = Math.floor(1.5 * GiB);
+    ok((await p6('/v1/uploads', { size: big }, H)).status === 201, 'an upload that fits is accepted');
+    ok((await p6('/v1/uploads', { size: big }, H)).status === 507, 'a second one is refused: the first was promised that space');
+    const again = await fetch(`${B6}/v1/uploads/${begun.id}`, { method: 'PATCH', headers: { ...H, 'upload-offset': '0' }, body: late });
+    ok(again.status === 204, 'once there is room the begun upload carries on');
+  } finally { s6.kill(); rmSync(d6, { recursive: true, force: true }); }
+}
+
 console.log(failures ? `\n${failures} FAILED` : '\nall passed');
 stop();
 process.exit(failures ? 1 : 0);
