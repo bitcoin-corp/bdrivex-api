@@ -508,6 +508,91 @@ console.log('production defaults: open sign-up, every b*X site');
   s5.kill(); rmSync(d5, { recursive: true, force: true });
 }
 
+// ---- a full disk: new uploads are refused, everything else goes on
+{
+  const { statfsSync } = await import('node:fs');
+  const d6 = mkdtempSync(join(tmpdir(), 'bdrivex-full-')), B6 = 'http://127.0.0.1:8796', secret = randomBytes(32).toString('hex');
+  const boot = async (minFree, quota = 2 ** 50) => {
+    const p = spawn(process.execPath, [join(here, '../src/server.js')], { env: { ...process.env, PORT: '8796', DATA_DIR: d6, ALLOWED_ORIGINS: ORIGIN, SESSION_SECRET: secret, SIGNUP: 'open', QUOTA_BYTES: String(quota), DISK_MIN_FREE_BYTES: String(minFree) }, stdio: ['ignore', 'inherit', 'ignore'] });
+    for (let i = 0; ; i++) { try { await fetch(B6 + '/health'); break; } catch { if (i > 50) throw new Error('server did not start'); await new Promise((r) => setTimeout(r, 100)); } }
+    return p;
+  };
+  const halt = (p) => new Promise((r) => { p.once('exit', r); p.kill(); });
+  let s6 = await boot(0);
+  try {
+    const p6 = (p, b, h = {}) => fetch(B6 + p, { method: 'POST', headers: { 'content-type': 'application/json', origin: ORIGIN, ...h }, body: JSON.stringify(b) });
+    const c6 = await (await p6('/v1/auth/challenge', { identityKey })).json();
+    const { signature } = await wallet.createSignature({ protocolID: c6.protocolID, keyID: c6.keyID, counterparty: 'anyone', data: Array.from(new TextEncoder().encode(c6.message)) });
+    const t6 = (await (await p6('/v1/auth/verify', { identityKey, nonce: c6.nonce, signature: Array.from(signature) })).json()).token;
+    const H = { authorization: `Bearer ${t6}`, origin: ORIGIN };
+    const kept = randomBytes(4096), late = randomBytes(4096);
+    const put = (b) => fetch(`${B6}/v1/blobs/${sha(b)}`, { method: 'PUT', headers: H, body: b });
+    ok((await put(kept)).status === 201, 'with room on the disk a file is saved');
+    const begun = await (await p6('/v1/uploads', { size: 4096 }, H)).json();
+    await halt(s6); s6 = await boot(2 ** 60);
+    const no = await p6('/v1/uploads', { size: 4096 }, H);
+    ok(no.status === 507 && /still download/.test((await no.json()).error), 'a full disk refuses a new upload and says why');
+    ok((await put(late)).status === 507, 'and a small file');
+    const chunk = await fetch(`${B6}/v1/uploads/${begun.id}`, { method: 'PATCH', headers: { ...H, 'upload-offset': '0' }, body: late });
+    ok(chunk.status === 507, 'and the rest of an upload that had begun');
+    ok((await put(kept)).status === 200, 'a file already saved is still answered');
+    const back = await fetch(`${B6}/v1/blobs/${sha(kept)}`, { headers: H });
+    ok(back.status === 200 && sha(Buffer.from(await back.arrayBuffer())) === sha(kept), 'saved files still download');
+    await halt(s6);
+    // Promises alone must never hold the space of others.
+    const st = statfsSync(d6), GiB = 2 ** 30;
+    s6 = await boot(Math.max(0, st.bavail * st.bsize - 2 * GiB));
+    const big = Math.floor(1.5 * GiB);
+    for (let i = 0; i < 4; i++) ok((await p6('/v1/uploads', { size: big }, H)).status === 201, `an upload that fits is accepted (${i + 1})`);
+    ok((await put(late)).status === 201, 'and four unsent promises do not stop somebody else saving a file');
+    ok((await p6('/v1/uploads', { size: 2 * GiB }, H)).status === 507, 'one that could never fit is refused');
+    const again = await fetch(`${B6}/v1/uploads/${begun.id}`, { method: 'PATCH', headers: { ...H, 'upload-offset': '0' }, body: late });
+    ok(again.status === 204, 'once there is room the begun upload carries on');
+    // A PUT that names a big size and then sends nothing holds no space of anybody else's.
+    const { request } = await import('node:http');
+    const stuck = Array.from({ length: 40 }, (_, i) => { const r = request(`${B6}/v1/blobs/${sha(String(i))}`, { method: 'PUT', headers: { ...H, 'content-length': String(60 * 2 ** 20) } }); r.on('error', () => {}); r.write('x'); return r; });
+    await new Promise((r) => setTimeout(r, 500));
+    ok((await put(randomBytes(4096))).status === 201, 'forty stalled 60 MB files do not stop another being saved');
+    for (const r of stuck) r.destroy();
+    await new Promise((r) => setTimeout(r, 300));
+    // The disk fills while a file is arriving (somebody else's data): the file stops and what had landed is removed.
+    await halt(s6);
+    const { writeFileSync: fillWith, readdirSync: ls } = await import('node:fs');
+    const now6 = statfsSync(d6);
+    s6 = await boot(Math.max(0, now6.bavail * now6.bsize - 120 * 2 ** 20));
+    const large = randomBytes(40 * 2 ** 20), tmpBefore = ls(join(d6, 'tmp')).length;
+    const slow = new Promise((done) => {
+      const r = request(`${B6}/v1/blobs/${sha(large)}`, { method: 'PUT', headers: { ...H, 'content-length': String(large.length) } }, (x) => { x.resume(); done(x.statusCode); });
+      r.on('error', () => done('cut'));
+      r.write(large.subarray(0, 2 ** 20), () => setTimeout(() => { fillWith(join(d6, 'other-service'), randomBytes(150 * 2 ** 20)); r.end(large.subarray(2 ** 20)); }, 300));
+    });
+    ok([507, 'cut'].includes(await slow), `a file still arriving stops when the disk fills (${await slow})`);
+    await new Promise((r) => setTimeout(r, 300));
+    ok(ls(join(d6, 'tmp')).length === tmpBefore, 'and leaves nothing behind');
+    // The same with thirty 3 MB files at once: none is big enough alone to be looked at, together they are.
+    rmSync(join(d6, 'other-service'));
+    await halt(s6);
+    const now7 = statfsSync(d6);
+    s6 = await boot(Math.max(0, now7.bavail * now7.bsize - 100 * 2 ** 20));
+    const many = Array.from({ length: 30 }, () => randomBytes(3 * 2 ** 20));
+    const answers = many.map((b) => new Promise((done) => {
+      const r = request(`${B6}/v1/blobs/${sha(b)}`, { method: 'PUT', headers: { ...H, 'content-length': String(b.length) } }, (x) => { x.resume(); done(x.statusCode); });
+      r.on('error', () => done('cut'));
+      r.write(b.subarray(0, 1024), () => setTimeout(() => r.end(b.subarray(1024)), 1500));
+    }));
+    await new Promise((r) => setTimeout(r, 700));
+    fillWith(join(d6, 'other-service'), randomBytes(150 * 2 ** 20));
+    const got = await Promise.all(answers), saved = got.filter((x) => x === 201).length;
+    ok(saved <= 3, `many small files at once stop too when the disk fills (${saved} of 30 saved)`);
+    rmSync(join(d6, 'other-service'));
+    await halt(s6);
+    // Two small files at once, with an allowance for one: exactly one is saved.
+    s6 = await boot(0, 4096 * 3 + 4096 + 4 * big + 100 + 4096 + saved * 3 * 2 ** 20);
+    const pair = await Promise.all([randomBytes(4096), randomBytes(4096)].map(put));
+    ok(pair.map((r) => r.status).sort().join() === '201,413', `two files at once cannot both take the last of an allowance (${pair.map((r) => r.status)})`);
+  } finally { s6.kill(); rmSync(d6, { recursive: true, force: true }); }
+}
+
 console.log(failures ? `\n${failures} FAILED` : '\nall passed');
 stop();
 process.exit(failures ? 1 : 0);
