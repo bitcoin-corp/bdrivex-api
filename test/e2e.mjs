@@ -569,10 +569,25 @@ console.log('production defaults: open sign-up, every b*X site');
     ok([507, 'cut'].includes(await slow), `a file still arriving stops when the disk fills (${await slow})`);
     await new Promise((r) => setTimeout(r, 300));
     ok(ls(join(d6, 'tmp')).length === tmpBefore, 'and leaves nothing behind');
+    // The same with thirty 3 MB files at once: none is big enough alone to be looked at, together they are.
+    rmSync(join(d6, 'other-service'));
+    await halt(s6);
+    const now7 = statfsSync(d6);
+    s6 = await boot(Math.max(0, now7.bavail * now7.bsize - 100 * 2 ** 20));
+    const many = Array.from({ length: 30 }, () => randomBytes(3 * 2 ** 20));
+    const answers = many.map((b) => new Promise((done) => {
+      const r = request(`${B6}/v1/blobs/${sha(b)}`, { method: 'PUT', headers: { ...H, 'content-length': String(b.length) } }, (x) => { x.resume(); done(x.statusCode); });
+      r.on('error', () => done('cut'));
+      r.write(b.subarray(0, 1024), () => setTimeout(() => r.end(b.subarray(1024)), 1500));
+    }));
+    await new Promise((r) => setTimeout(r, 700));
+    fillWith(join(d6, 'other-service'), randomBytes(150 * 2 ** 20));
+    const got = await Promise.all(answers), saved = got.filter((x) => x === 201).length;
+    ok(saved <= 3, `many small files at once stop too when the disk fills (${saved} of 30 saved)`);
     rmSync(join(d6, 'other-service'));
     await halt(s6);
     // Two small files at once, with an allowance for one: exactly one is saved.
-    s6 = await boot(0, 4096 * 3 + 4096 + 4 * big + 100 + 4096);
+    s6 = await boot(0, 4096 * 3 + 4096 + 4 * big + 100 + 4096 + saved * 3 * 2 ** 20);
     const pair = await Promise.all([randomBytes(4096), randomBytes(4096)].map(put));
     ok(pair.map((r) => r.status).sort().join() === '201,413', `two files at once cannot both take the last of an allowance (${pair.map((r) => r.status)})`);
   } finally { s6.kill(); rmSync(d6, { recursive: true, force: true }); }

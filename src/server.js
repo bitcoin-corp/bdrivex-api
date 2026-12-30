@@ -240,6 +240,14 @@ async function diskRoom(size) {
   fail(507, 'bDriveX is full for now, so new uploads are paused. Your files are safe and you can still download them.');
 }
 
+let since = 0, looking = null; // bytes landed since the disk was last looked at, from every request together
+/** Call as bytes land. Every DISK_LOOK of them, whoever sent them, returns a promise to wait on: it fails if the disk is full. */
+function landing(bytes) {
+  since += bytes;
+  if (!looking && since < DISK_LOOK) return null;
+  return looking ??= (async () => { since = 0; await diskRoom(0); })().finally(() => { looking = null; });
+}
+
 const putting = new Map(); // owner -> bytes of PUTs in progress, which have no uploads row yet. Counts for that owner only.
 /** Counts `size` bytes in `owner`'s allowance until the returned function is called. */
 function arriving(size, owner) {
@@ -298,15 +306,14 @@ async function serveBlob(req, res, hash, extra = {}) {
 
 /** Write the request body to `path` at `offset`, at most `max` bytes. On any failure the file is cut back. */
 async function writeBody(req, path, offset, max, onChunk) {
-  let n = 0, looked = 0;
+  let n = 0;
   const counter = new Transform({
     transform(c, _e, cb) {
       n += c.length;
       if (n > max) return cb(new HttpError(413, 'Chunk is larger than the upload has room for.'));
       onChunk?.(c);
-      if (n - looked < DISK_LOOK) return cb(null, c);
-      looked = n;
-      diskRoom(c.length).then(() => cb(null, c), cb);
+      const look = landing(c.length);
+      if (look) look.then(() => cb(null, c), cb); else cb(null, c);
     },
   });
   try {
