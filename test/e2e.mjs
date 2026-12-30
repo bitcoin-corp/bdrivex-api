@@ -512,8 +512,8 @@ console.log('production defaults: open sign-up, every b*X site');
 {
   const { statfsSync } = await import('node:fs');
   const d6 = mkdtempSync(join(tmpdir(), 'bdrivex-full-')), B6 = 'http://127.0.0.1:8796', secret = randomBytes(32).toString('hex');
-  const boot = async (minFree) => {
-    const p = spawn(process.execPath, [join(here, '../src/server.js')], { env: { ...process.env, PORT: '8796', DATA_DIR: d6, ALLOWED_ORIGINS: ORIGIN, SESSION_SECRET: secret, SIGNUP: 'open', QUOTA_BYTES: String(2 ** 50), DISK_MIN_FREE_BYTES: String(minFree) }, stdio: ['ignore', 'inherit', 'ignore'] });
+  const boot = async (minFree, quota = 2 ** 50) => {
+    const p = spawn(process.execPath, [join(here, '../src/server.js')], { env: { ...process.env, PORT: '8796', DATA_DIR: d6, ALLOWED_ORIGINS: ORIGIN, SESSION_SECRET: secret, SIGNUP: 'open', QUOTA_BYTES: String(quota), DISK_MIN_FREE_BYTES: String(minFree) }, stdio: ['ignore', 'inherit', 'ignore'] });
     for (let i = 0; ; i++) { try { await fetch(B6 + '/health'); break; } catch { if (i > 50) throw new Error('server did not start'); await new Promise((r) => setTimeout(r, 100)); } }
     return p;
   };
@@ -539,14 +539,20 @@ console.log('production defaults: open sign-up, every b*X site');
     const back = await fetch(`${B6}/v1/blobs/${sha(kept)}`, { headers: H });
     ok(back.status === 200 && sha(Buffer.from(await back.arrayBuffer())) === sha(kept), 'saved files still download');
     await halt(s6);
-    // Room for one of two big uploads: the second is refused because the first was promised the space.
+    // Promises alone must never hold the space of others.
     const st = statfsSync(d6), GiB = 2 ** 30;
     s6 = await boot(Math.max(0, st.bavail * st.bsize - 2 * GiB));
     const big = Math.floor(1.5 * GiB);
-    ok((await p6('/v1/uploads', { size: big }, H)).status === 201, 'an upload that fits is accepted');
-    ok((await p6('/v1/uploads', { size: big }, H)).status === 507, 'a second one is refused: the first was promised that space');
+    for (let i = 0; i < 4; i++) ok((await p6('/v1/uploads', { size: big }, H)).status === 201, `an upload that fits is accepted (${i + 1})`);
+    ok((await put(late)).status === 201, 'and four unsent promises do not stop somebody else saving a file');
+    ok((await p6('/v1/uploads', { size: 2 * GiB }, H)).status === 507, 'one that could never fit is refused');
     const again = await fetch(`${B6}/v1/uploads/${begun.id}`, { method: 'PATCH', headers: { ...H, 'upload-offset': '0' }, body: late });
     ok(again.status === 204, 'once there is room the begun upload carries on');
+    await halt(s6);
+    // Two small files at once, with an allowance for one: exactly one is saved.
+    s6 = await boot(0, 4096 * 2 + 4096 + 4 * big + 100 + 4096);
+    const pair = await Promise.all([randomBytes(4096), randomBytes(4096)].map(put));
+    ok(pair.map((r) => r.status).sort().join() === '201,413', `two files at once cannot both take the last of an allowance (${pair.map((r) => r.status)})`);
   } finally { s6.kill(); rmSync(d6, { recursive: true, force: true }); }
 }
 

@@ -219,7 +219,7 @@ async function auth(req, r) {
 
 function usage(owner) {
   const u = S.usage.get(owner);
-  return { bytes: u.stored, files: u.files, pending: u.pending, quota: quotaOf(owner), maxFile: MAX_FILE };
+  return { bytes: u.stored, files: u.files, pending: u.pending + (putting.get(owner) ?? 0), quota: quotaOf(owner), maxFile: MAX_FILE };
 }
 function roomFor(owner, size) {
   if (size > MAX_FILE) fail(413, `Files up to ${Math.floor(MAX_FILE / GiB)} GB for now.`);
@@ -227,14 +227,27 @@ function roomFor(owner, size) {
   if (u.bytes + u.pending + size > quotaOf(owner)) fail(413, 'That would take you over your storage allowance. Delete something first.');
 }
 
-// The disk is shared with other services, so uploads stop while DISK_MIN_FREE_BYTES would still be left. What unfinished
-// uploads and requests in flight were promised counts as used. Reading, links and deleting go on as usual.
+// The disk is shared with other services, so uploads stop when less than DISK_MIN_FREE_BYTES would be left. Only bytes
+// on the disk or arriving right now count, never what an upload says it will send: a promise costs nothing to make, so
+// counting it would let one person hold the space of everyone. Each chunk is checked. Reading and deleting go on.
 const MIN_FREE = env.DISK_MIN_FREE_BYTES ? Number(env.DISK_MIN_FREE_BYTES) : 8 * GiB;
 if (!Number.isFinite(MIN_FREE) || MIN_FREE < 0) throw new Error('DISK_MIN_FREE_BYTES must be a number of bytes.');
 let inFlight = 0;
-async function diskRoom(size, promised) {
+const putting = new Map(); // owner -> bytes of PUTs in progress, which have no uploads row yet
+/** Counts `size` bytes as arriving until the returned function is called. No waiting between a check and this. */
+function arriving(size, owner) {
+  inFlight += size;
+  if (owner) putting.set(owner, (putting.get(owner) ?? 0) + size);
+  return () => {
+    inFlight -= size;
+    if (!owner) return;
+    const left = putting.get(owner) - size;
+    if (left > 0) putting.set(owner, left); else putting.delete(owner);
+  };
+}
+async function diskRoom(size) {
   const d = await statfs(DATA);
-  const free = d.bavail * d.bsize - inFlight - (promised ? S.owed.get().n : 0) - size;
+  const free = d.bavail * d.bsize - inFlight - size;
   if (free >= MIN_FREE) return;
   if (bump('disk|warned', 3600_000) === 1) console.error(`[bdrivex] uploads refused: ${(d.bavail * d.bsize / GiB).toFixed(1)} GB of disk free`);
   fail(507, 'bDriveX is full for now, so new uploads are paused. Your files are safe and you can still download them.');
@@ -360,7 +373,7 @@ route('POST', /^\/v1\/uploads$/, async (req, owner) => {
   const { size } = await readJson(req);
   if (!Number.isSafeInteger(size) || size < 32) fail(400, 'size (bytes of sealed file) is required.');
   roomFor(owner, size);
-  await diskRoom(size, true);
+  await diskRoom(size);
   roomFor(owner, size); // again, with no wait after it: another request may have taken the allowance meanwhile
   const id = newId();
   S.uploads.add.run(id, owner, size, now(), now());
@@ -386,13 +399,16 @@ route('PATCH', /^\/v1\/uploads\/([\w-]+)$/, async (req, owner, [id]) => {
   if (busy.has(id)) fail(409, 'This upload is already receiving a chunk.', { 'upload-offset': String(u.received) });
   const len = Number(req.headers['content-length']) || CHUNK_MAX;
   busy.add(id);
+  const chunk = Math.min(len, CHUNK_MAX, u.size - off);
+  let landed;
   try {
-    await diskRoom(Math.min(len, CHUNK_MAX, u.size - off), false); // the disk may have filled since the upload began
+    await diskRoom(chunk); // the disk may have filled since the upload began
+    landed = arriving(chunk);
     spend('upload', owner, Math.min(len, CHUNK_MAX), UPLOAD_PER_DAY, 'You have uploaded a lot today. Carry on tomorrow.');
     const n = await writeBody(req, tmpPath(id), off, Math.min(CHUNK_MAX, u.size - off));
     S.uploads.advance.run(off + n, now(), id);
     return [204, null, { 'upload-offset': String(off + n) }];
-  } finally { busy.delete(id); }
+  } finally { landed?.(); busy.delete(id); }
 }, { auth: true });
 
 route('POST', /^\/v1\/uploads\/([\w-]+)\/complete$/, async (req, owner, [id]) => {
@@ -433,23 +449,23 @@ route('PUT', /^\/v1\/blobs\/([0-9a-f]{64})$/, async (req, owner, [hash]) => {
   if (len > PUT_MAX) fail(413, 'Use /v1/uploads for files over 64 MB.');
   if (S.files.get.get(owner, hash)) { req.resume(); return [200, { hash, size: len }]; }
   roomFor(owner, len);
-  await diskRoom(len, true);
-  spend('upload', owner, len, UPLOAD_PER_DAY, 'You have uploaded a lot today. Carry on tomorrow.');
-  const id = newId(), tmp = tmpPath(id);
-  const h = createHash('sha256');
-  let n;
-  inFlight += len;
+  await diskRoom(len);
+  roomFor(owner, len); // again: another request may have taken the allowance meanwhile
+  const landed = arriving(len, owner);
   try {
+    spend('upload', owner, len, UPLOAD_PER_DAY, 'You have uploaded a lot today. Carry on tomorrow.');
+    const id = newId(), tmp = tmpPath(id);
     await (await open(tmp, 'w')).close();
-    n = await writeBody(req, tmp, 0, len, (c) => h.update(c));
-  } finally { inFlight -= len; }
-  if (n !== len || h.digest('hex') !== hash) {
-    await rm(tmp, { force: true });
-    fail(422, 'The body does not match its hash.');
-  }
-  await store(tmp, hash);
-  S.files.add.run(owner, hash, len, req.headers['x-bdx-meta'] || null, now());
-  return [201, { hash, size: len }];
+    const h = createHash('sha256');
+    const n = await writeBody(req, tmp, 0, len, (c) => h.update(c));
+    if (n !== len || h.digest('hex') !== hash) {
+      await rm(tmp, { force: true });
+      fail(422, 'The body does not match its hash.');
+    }
+    await store(tmp, hash);
+    S.files.add.run(owner, hash, len, req.headers['x-bdx-meta'] || null, now());
+    return [201, { hash, size: len }];
+  } finally { landed(); } // only now: from here the file itself counts
 }, { auth: true });
 
 route('GET', /^\/v1\/blobs\/([0-9a-f]{64})$/, async (req, owner, [hash], res) => {

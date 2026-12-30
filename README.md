@@ -77,8 +77,8 @@ should tell apart comes as `{error: "<code>", message: "<sentence>"}`: so far on
 days, 10 GB uploaded per wallet per day, 50 GB of link downloads per sender per day, and request limits per IP and per
 wallet on sign-in, uploads, link creation, downloads and reports.
 
-New uploads get a 507 while the disk has less than `DISK_MIN_FREE_BYTES` (8 GB) left, counting what unfinished uploads
-were promised. Reading, links and deleting go on as usual.
+New uploads, and each further chunk, get a 507 when less than `DISK_MIN_FREE_BYTES` (8 GB) of the disk would be left. An
+upload paused that way carries on once there is room. Reading, links and deleting go on as usual.
 
 ## BDX1 sealed format (for other clients)
 
